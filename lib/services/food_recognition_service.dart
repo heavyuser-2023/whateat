@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import '../models/food_analysis_result.dart';
+import '../models/meal.dart';
 import '../utils/logger.dart';
 import 'prompt_config.dart';
 
@@ -141,16 +142,22 @@ class FoodRecognitionService {
 
   Future<List<FoodRecommendation>> recognizeFoodAndGetRecommendations(
     File imageFile,
-    List<String> healthConditions,
-  ) async {
-    final result = await analyzeFoodImage(imageFile, healthConditions);
+    List<String> healthConditions, {
+    List<Meal> recentMeals = const [],
+  }) async {
+    final result = await analyzeFoodImage(
+      imageFile,
+      healthConditions,
+      recentMeals: recentMeals,
+    );
     return result.recommendations;
   }
 
   Future<FoodAnalysisResult> analyzeFoodImage(
     File imageFile,
-    List<String> healthConditions,
-  ) async {
+    List<String> healthConditions, {
+    List<Meal> recentMeals = const [],
+  }) async {
     try {
       const int maxImageSizeInBytes = 4 * 1024 * 1024; // 4MB limit
       final Uint8List imageBytes = await _compressImage(imageFile, maxImageSizeInBytes);
@@ -162,12 +169,17 @@ class FoodRecognitionService {
       final String healthConditionsText = healthConditions.isEmpty 
           ? '특별한 건강 상태가 없음'
           : healthConditions.join(', ');
-      
-      final promptText = FoodRecognitionPrompts.foodAnalysisPrompt(healthConditionsText, langInstruction);
+
+      final recentMealsSummary = FoodRecognitionPrompts.formatRecentMealsSummary(recentMeals);
+      final promptText = FoodRecognitionPrompts.foodAnalysisPrompt(
+        healthConditionsText,
+        langInstruction,
+        recentMealsSummary: recentMealsSummary,
+      );
       final payload = buildRequestPayload(promptText, base64Image);
 
       AppLogger.info(
-        'Calling Gemini API ($modelId, thinkingLevel: $thinkingLevel) via Dio... (Language: $langCode)',
+        'Calling Gemini API ($modelId, thinkingLevel: $thinkingLevel, recentMeals: ${recentMeals.length}) via Dio... (Language: $langCode)',
       );
       final stopwatch = Stopwatch()..start();
       

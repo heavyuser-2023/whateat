@@ -1,7 +1,45 @@
+import 'package:intl/intl.dart';
+import '../models/meal.dart';
+
 class FoodRecognitionPrompts {
-  static String foodAnalysisPrompt(String healthConditionsText, String langInstruction) {
+  static String formatRecentMealsSummary(List<Meal> recentMeals, {int maxItems = 10}) {
+    if (recentMeals.isEmpty) return '';
+
+    final dateFormat = DateFormat('MM/dd');
+    final lines = recentMeals.take(maxItems).map((meal) {
+      final dateStr = dateFormat.format(meal.date);
+      final scorePart = meal.compatibilityScore != null
+          ? ' (적합도 ${(meal.compatibilityScore! * 100).round()}%)'
+          : '';
+      final trimmedMemo = meal.memo.trim();
+      final memoPart = trimmedMemo.isNotEmpty
+          ? ' - 메모: ${trimmedMemo.length > 40 ? '${trimmedMemo.substring(0, 40)}...' : trimmedMemo}'
+          : '';
+      return '- $dateStr ${meal.mealType.label}: ${meal.name}$scorePart$memoPart';
+    }).join('\n');
+
+    return lines;
+  }
+
+  static String foodAnalysisPrompt(
+    String healthConditionsText,
+    String langInstruction, {
+    String? recentMealsSummary,
+  }) {
+    final hasHistory =
+        recentMealsSummary != null && recentMealsSummary.trim().isNotEmpty;
+    final historySection = hasHistory
+        ? '''
+
+최근 7일간 사용자의 식사 기록:
+$recentMealsSummary
+
+최근 식사 기록도 함께 고려하여 영양 균형이나 반복되는 식습관(예: 나트륨·당류·탄수화물 편중, 단백질·채소 부족 등)을 보완할 수 있도록 평가(evaluation)와 추천(recommendations)에 반영해주세요.
+'''
+        : '';
+
     return '''
-이 이미지에 있는 음식을 분석하고 다음 건강 상태에 적합한지 평가해주세요: $healthConditionsText.
+이 이미지에 있는 음식을 분석하고 다음 건강 상태에 적합한지 평가해주세요: $healthConditionsText.$historySection
 
 지정된 응답 스키마에 맞춰 다음 내용을 작성해주세요:
 1. 인식된 음식 이름 (recognized_food)

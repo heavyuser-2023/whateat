@@ -1,5 +1,36 @@
 import 'dart:convert';
-import 'dart:io';
+import '../utils/logger.dart';
+
+enum MealType {
+  breakfast('breakfast', '아침'),
+  lunch('lunch', '점심'),
+  dinner('dinner', '저녁'),
+  snack('snack', '간식');
+
+  final String storageKey;
+  final String label;
+
+  const MealType(this.storageKey, this.label);
+
+  static MealType fromStorage(String? value, {DateTime? fallbackDate}) {
+    if (value != null && value.isNotEmpty) {
+      for (final type in MealType.values) {
+        if (type.storageKey == value || type.label == value) {
+          return type;
+        }
+      }
+    }
+    return inferFromDateTime(fallbackDate ?? DateTime.now());
+  }
+
+  static MealType inferFromDateTime(DateTime dateTime) {
+    final hour = dateTime.hour;
+    if (hour >= 5 && hour < 11) return MealType.breakfast;
+    if (hour >= 11 && hour < 16) return MealType.lunch;
+    if (hour >= 16 && hour < 22) return MealType.dinner;
+    return MealType.snack;
+  }
+}
 
 class Meal {
   final int? id;
@@ -9,6 +40,9 @@ class Meal {
   final List<int>? imageData;
   final DateTime date;
   final List<String> healthConditions;
+  final double? compatibilityScore;
+  final MealType mealType;
+  final String memo;
 
   Meal({
     this.id,
@@ -18,7 +52,10 @@ class Meal {
     this.imageData,
     required this.date,
     required this.healthConditions,
-  });
+    this.compatibilityScore,
+    MealType? mealType,
+    this.memo = '',
+  }) : mealType = mealType ?? MealType.inferFromDateTime(date);
 
   Map<String, dynamic> toMap() {
     return {
@@ -29,79 +66,82 @@ class Meal {
       'imageData': imageData,
       'date': date.toIso8601String(),
       'healthConditions': jsonEncode(healthConditions),
+      'compatibilityScore': compatibilityScore,
+      'mealType': mealType.storageKey,
+      'memo': memo,
     };
   }
 
   factory Meal.fromMap(Map<String, dynamic> map) {
     try {
-      // ID 처리 (null이거나 숫자 타입이 아닌 경우 처리)
       int? id;
       if (map['id'] != null) {
         id = map['id'] is int ? map['id'] : int.tryParse(map['id'].toString());
       }
-      
-      // 날짜 처리
+
       DateTime date;
       try {
         date = DateTime.parse(map['date']);
       } catch (e) {
-        print('날짜 파싱 오류: ${map['date']}');
-        date = DateTime.now(); // 기본값 사용
+        AppLogger.warning('날짜 파싱 오류: ${map['date']}');
+        date = DateTime.now();
       }
-      
-      // 이미지 경로 처리
-      String imagePath = map['imagePath'] ?? '';
-      
-      // 이미지 데이터 처리
+
+      final String imagePath = map['imagePath']?.toString() ?? '';
+
       List<int>? imageData;
       if (map['imageData'] != null) {
         imageData = List<int>.from(map['imageData']);
       }
-      
-      // 이미지 경로 유효성 확인
-      if (imagePath.isNotEmpty) {
-        try {
-          final file = File(imagePath);
-          final exists = file.existsSync();
-          if (!exists) {
-            print('경고: 이미지 파일 없음 - $imagePath');
-            
-            // 파일이 존재하지 않아도 앱이 중단되지 않도록 경로는 그대로 유지
-            // 화면에서 이미지 로드 시 플레이스홀더를 표시할 수 있도록 함
-          }
-        } catch (e) {
-          print('이미지 파일 확인 중 오류 발생: $e');
-        }
-      } else {
-        print('경고: 이미지 경로가 비어 있음');
-      }
-      
-      // 건강 조건 목록 처리
+
       List<String> healthConditions = [];
       try {
         if (map['healthConditions'] != null) {
-          var decodedConditions = jsonDecode(map['healthConditions']);
+          final decodedConditions = map['healthConditions'] is String
+              ? jsonDecode(map['healthConditions'])
+              : map['healthConditions'];
           if (decodedConditions is List) {
             healthConditions = List<String>.from(decodedConditions);
           }
         }
       } catch (e) {
-        print('건강 조건 파싱 오류: ${map['healthConditions']}');
-        // 기본 빈 목록 사용
+        AppLogger.warning('건강 조건 파싱 오류: ${map['healthConditions']}');
       }
-      
+
+      double? compatibilityScore;
+      if (map['compatibilityScore'] != null) {
+        final rawScore = map['compatibilityScore'];
+        if (rawScore is num) {
+          compatibilityScore = rawScore.toDouble().clamp(0.0, 1.0);
+        } else {
+          final parsed = double.tryParse(rawScore.toString());
+          if (parsed != null) {
+            compatibilityScore = parsed.clamp(0.0, 1.0);
+          }
+        }
+      }
+
+      final mealType = MealType.fromStorage(
+        map['mealType']?.toString(),
+        fallbackDate: date,
+      );
+
+      final String memo = map['memo']?.toString() ?? '';
+
       return Meal(
         id: id,
-        name: map['name'] ?? '알 수 없는 식사',
-        description: map['description'] ?? '',
+        name: map['name']?.toString() ?? '알 수 없는 식사',
+        description: map['description']?.toString() ?? '',
         imagePath: imagePath,
         imageData: imageData,
         date: date,
         healthConditions: healthConditions,
+        compatibilityScore: compatibilityScore,
+        mealType: mealType,
+        memo: memo,
       );
     } catch (e) {
-      print('Meal 객체 생성 중 오류: $e');
-      // 최소한의 기본 정보로 객체 생성 (앱 크래시 방지)
+      AppLogger.error('Meal 객체 생성 중 오류', e);
       return Meal(
         id: null,
         name: '데이터 오류',
@@ -122,6 +162,9 @@ class Meal {
     List<int>? imageData,
     DateTime? date,
     List<String>? healthConditions,
+    double? compatibilityScore,
+    MealType? mealType,
+    String? memo,
   }) {
     return Meal(
       id: id ?? this.id,
@@ -131,8 +174,9 @@ class Meal {
       imageData: imageData ?? this.imageData,
       date: date ?? this.date,
       healthConditions: healthConditions ?? this.healthConditions,
+      compatibilityScore: compatibilityScore ?? this.compatibilityScore,
+      mealType: mealType ?? this.mealType,
+      memo: memo ?? this.memo,
     );
   }
 }
-
- 

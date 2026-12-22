@@ -4,7 +4,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import '../database/database_helper.dart';
@@ -33,7 +32,6 @@ class InitializationService {
         _initMobileAds(),
         _initDatabase(),
         _initFileSystem(),
-        _initSharedPreferences(),
       ]);
 
       AppLogger.info('All essential services initialized in ${stopwatch.elapsedMilliseconds}ms');
@@ -95,14 +93,6 @@ class InitializationService {
     if (!mealImagesDir.existsSync()) {
       await mealImagesDir.create(recursive: true);
       AppLogger.info('Created meal_images directory');
-    }
-  }
-
-  Future<void> _initSharedPreferences() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (prefs.getString('saved_meals') == null) {
-      await prefs.setString('saved_meals', '[]');
-      AppLogger.info('Initialized empty saved_meals in SharedPreferences');
     }
   }
   

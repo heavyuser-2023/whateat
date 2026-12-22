@@ -2,18 +2,17 @@ import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:path/path.dart' as path_pkg;
-import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/food_analysis_result.dart';
 import '../models/meal.dart';
 import '../repositories/food_repository.dart';
+import '../theme/app_theme.dart';
 import '../utils/logger.dart';
-import 'meal_history_screen.dart';
+import '../utils/meal_image_storage.dart';
 import '../widgets/google_banner_ad.dart';
+import 'meal_history_screen.dart';
+
 class RecommendationsScreen extends StatefulWidget {
   final File imageFile;
   final List<String> healthConditions;
@@ -31,6 +30,7 @@ class RecommendationsScreen extends StatefulWidget {
 class _RecommendationsScreenState extends State<RecommendationsScreen> {
   final FoodRepository _foodRepository = FoodRepository();
   bool _isLoading = true;
+  bool _isSaving = false;
   bool _hasError = false;
   String _errorMessage = '';
   List<FoodRecommendation> _recommendations = [];
@@ -117,90 +117,254 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     );
   }
 
-  Future<void> _saveMeal() async {
-    AppLogger.info('식사 저장 시작');
-    
+  double? _calculateSelectedAverageScore() {
+    final selectedRecs = _recommendations
+        .where((rec) => _selectedFoodNames.contains(rec.name))
+        .toList();
+    if (selectedRecs.isEmpty) return null;
+    final total = selectedRecs.fold<double>(
+      0.0,
+      (sum, rec) => sum + rec.compatibilityScore,
+    );
+    return (total / selectedRecs.length).clamp(0.0, 1.0);
+  }
+
+  Future<void> _showSaveMealSheet() async {
+    if (_selectedFoodNames.isEmpty) {
+      _showErrorDialog('저장할 음식을 한 개 이상 선택해주세요');
+      return;
+    }
+
+    final avgScore = _calculateSelectedAverageScore();
+    MealType selectedMealType = MealType.inferFromDateTime(DateTime.now());
+    final memoController = TextEditingController();
+
+    final result = await showModalBottomSheet<({MealType mealType, String memo})>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+            return Container(
+              padding: EdgeInsets.fromLTRB(24, 16, 24, 24 + bottomInset),
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 40,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.grey.shade300,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '식사 기록 저장',
+                            style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                ),
+                          ),
+                        ),
+                        if (avgScore != null)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.chipBackground,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              '적합도 ${(avgScore * 100).round()}%',
+                              style: const TextStyle(
+                                color: AppColors.secondary,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      _selectedFoodNames.join(', '),
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            color: AppColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    const SizedBox(height: 20),
+                    const Text(
+                      '끼니 구분',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: MealType.values.map((type) {
+                        final isSelected = selectedMealType == type;
+                        return ChoiceChip(
+                          label: Text(type.label),
+                          selected: isSelected,
+                          onSelected: (_) {
+                            setSheetState(() {
+                              selectedMealType = type;
+                            });
+                          },
+                          selectedColor: AppColors.primary,
+                          backgroundColor: AppColors.background,
+                          labelStyle: TextStyle(
+                            color: isSelected ? Colors.white : AppColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 20),
+                    const Text(
+                      '메모 (선택)',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: memoController,
+                      maxLength: 150,
+                      maxLines: 2,
+                      decoration: InputDecoration(
+                        hintText: '예: 국물은 남기고 건더기 위주로 먹음',
+                        hintStyle: TextStyle(color: Colors.grey.shade400, fontSize: 14),
+                        filled: true,
+                        fillColor: AppColors.background,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(16),
+                          borderSide: BorderSide.none,
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 14,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(sheetContext, (
+                            mealType: selectedMealType,
+                            memo: memoController.text.trim(),
+                          ));
+                        },
+                        icon: const Icon(Icons.bookmark_added_rounded),
+                        label: const Text('기록 저장하기'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    memoController.dispose();
+
+    if (result != null) {
+      await _persistMeal(mealType: result.mealType, memo: result.memo);
+    }
+  }
+
+  Future<void> _persistMeal({
+    required MealType mealType,
+    required String memo,
+  }) async {
+    AppLogger.info('식사 저장 시작 (${mealType.label})');
+
     try {
       setState(() {
-        _isLoading = true;
+        _isSaving = true;
       });
 
-      // 사용자가 최소 하나의 음식 항목을 선택했는지 확인
-      if (_selectedFoodNames.isEmpty) {
-        _showErrorDialog('저장할 음식을 한 개 이상 선택해주세요');
-        setState(() {
-          _isLoading = false;
-        });
-        return;
-      }
-
-      // 원본 이미지 파일 접근 확인
       if (!await widget.imageFile.exists()) {
         AppLogger.error('원본 이미지 파일이 존재하지 않음: ${widget.imageFile.path}');
-        _showErrorDialog('이미지 파일이 없어 저장할 수 없습니다');
-        setState(() {
-          _isLoading = false;
-        });
+        if (mounted) {
+          setState(() => _isSaving = false);
+          _showErrorDialog('이미지 파일이 없어 저장할 수 없습니다');
+        }
         return;
       }
 
-      final String fileName = '${DateTime.now().millisecondsSinceEpoch}.jpg';
-      
-      // 앱 내부 저장소 디렉토리 경로 획득
-      final Directory appDir = await getApplicationDocumentsDirectory();
-      final String mealImagesPath = path_pkg.join(appDir.path, 'meal_images');
-      
-      // 디렉토리 생성 (없는 경우)
-      final Directory mealImagesDir = Directory(mealImagesPath);
-      if (!await mealImagesDir.exists()) {
-        await mealImagesDir.create(recursive: true);
-      }
-      
-      // 저장할 이미지 경로
-      final String savedImagePath = path_pkg.join(mealImagesPath, fileName);
+      final String relativeImagePath =
+          await MealImageStorage.saveCompressedMealImage(widget.imageFile);
+      final double? averageScore = _calculateSelectedAverageScore();
 
-      // 이미지 파일 복사
-      await widget.imageFile.copy(savedImagePath);
-      AppLogger.info('이미지 저장됨: $savedImagePath');
-      
-      List<int> imageData = await widget.imageFile.readAsBytes();
-      AppLogger.info('이미지 데이터 크기: ${imageData.length} 바이트');
-
-      // 식사 정보 객체 생성
       final meal = Meal(
         name: _selectedFoodNames.join(', '),
         description: _recommendations
             .where((rec) => _selectedFoodNames.contains(rec.name))
             .map((rec) => '${rec.name}: ${rec.description}')
             .join('\n\n'),
-        imagePath: savedImagePath,
-        imageData: imageData,
+        imagePath: relativeImagePath,
         date: DateTime.now(),
         healthConditions: widget.healthConditions,
+        compatibilityScore: averageScore,
+        mealType: mealType,
+        memo: memo,
       );
-
-      AppLogger.info('Saving meal with name: ${meal.name}');
 
       final int mealId = await _foodRepository.saveMeal(meal);
       AppLogger.info('저장된 식사 ID: $mealId');
-      
-      // 식사 목록 업데이트 (SharedPreferences)
-      await _updateMealRecords();
-      
+
+      if (!mounted) return;
       setState(() {
-        _isLoading = false;
+        _isSaving = false;
       });
 
-      // 저장 완료 메시지 표시
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('식사 정보가 저장되었습니다')),
+        SnackBar(
+          content: Text('${mealType.label} 식사 기록이 저장되었습니다'),
+          action: SnackBarAction(
+            label: '기록 보기',
+            onPressed: _viewMealHistory,
+          ),
+        ),
       );
     } catch (e) {
       AppLogger.error('식사 저장 오류', e);
-      setState(() {
-        _isLoading = false;
-      });
-      _showErrorDialog('식사 정보를 저장하는 중 오류가 발생했습니다: $e');
+      if (mounted) {
+        setState(() {
+          _isSaving = false;
+        });
+        _showErrorDialog('식사 정보를 저장하는 중 오류가 발생했습니다: $e');
+      }
     }
   }
 
@@ -208,7 +372,7 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     AppLogger.info('식사 기록 화면으로 이동');
     
     // 식사 저장 중이면 완료될 때까지 기다림
-    if (_isLoading) {
+    if (_isLoading || _isSaving) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('식사 저장 중입니다. 잠시 기다려주세요.')),
       );
@@ -222,7 +386,6 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
       ),
     ).then((_) {
       AppLogger.info('식사 기록 화면에서 돌아옴');
-      // setState(() {}); // 선택 상태 유지를 위해 이 부분 제거
     });
   }
   
@@ -232,14 +395,15 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final double statusBarHeight = MediaQuery.of(context).padding.top;
+    final bool canSave =
+        !_isLoading && !_hasError && _recommendations.isNotEmpty && _selectedFoodNames.isNotEmpty;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.dark,
       child: Scaffold(
         extendBodyBehindAppBar: true,
         appBar: AppBar(
-          backgroundColor: Colors.white.withOpacity(0.85),
+          backgroundColor: Colors.white.withValues(alpha: 0.85),
           elevation: 0,
           flexibleSpace: ClipRRect(
             child: BackdropFilter(
@@ -261,10 +425,10 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
               onPressed: _viewMealHistory,
               tooltip: '식사 기록 보기',
             ),
-            if (_recommendations.isNotEmpty && _selectedFoodNames.isNotEmpty)
+            if (canSave)
               IconButton(
                 icon: const Icon(Icons.bookmark_add_rounded),
-                onPressed: _isLoading ? null : _saveMeal,
+                onPressed: _isSaving ? null : _showSaveMealSheet,
                 tooltip: '선택한 음식을 저장',
               ),
           ],
@@ -301,8 +465,52 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
                     : Column(
                         children: [
                           Expanded(child: _buildResultView()),
+                          if (canSave) _buildBottomSaveBar(),
                         ],
                       ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBottomSaveBar() {
+    final avgScore = _calculateSelectedAverageScore();
+    return Container(
+      padding: EdgeInsets.fromLTRB(
+        20,
+        12,
+        20,
+        12 + MediaQuery.of(context).padding.bottom,
+      ),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.06),
+            blurRadius: 16,
+            offset: const Offset(0, -4),
+          ),
+        ],
+      ),
+      child: SizedBox(
+        width: double.infinity,
+        child: ElevatedButton.icon(
+          onPressed: _isSaving ? null : _showSaveMealSheet,
+          icon: _isSaving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Icon(Icons.bookmark_add_rounded),
+          label: Text(
+            _isSaving
+                ? '저장 중...'
+                : '선택한 ${_selectedFoodNames.length}개 식사 기록하기${avgScore != null ? ' (${(avgScore * 100).round()}%)' : ''}',
           ),
         ),
       ),
@@ -918,21 +1126,4 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
       }
     });
   }
-
-  // 식사 레코드 목록 업데이트
-  Future<void> _updateMealRecords() async {
-    try {
-      final meals = await _foodRepository.getMealHistory();
-      final prefs = await SharedPreferences.getInstance();
-      
-      // ID 목록 생성
-      final List<int> mealIds = meals.map((meal) => meal.id!).toList();
-      
-      // SharedPreferences에 저장
-      await prefs.setString('meal_records', jsonEncode(mealIds));
-      AppLogger.info('식사 기록 업데이트됨: ${mealIds.length}개 항목');
-    } catch (e) {
-      AppLogger.error('식사 기록 업데이트 중 오류', e);
-    }
-  }
-} 
+}

@@ -3,79 +3,61 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
-import 'dart:typed_data';
-import '../database/database_helper.dart';
+import '../models/diet_summary.dart';
 import '../models/meal.dart';
+import '../repositories/food_repository.dart';
+import '../theme/app_theme.dart';
+import '../utils/logger.dart';
+import '../utils/meal_image_storage.dart';
 import '../widgets/photo_viewer_screen.dart';
-import 'package:flutter/rendering.dart';
+import '../widgets/weekly_diet_summary_card.dart';
 
 class MealHistoryScreen extends StatefulWidget {
   final bool refreshOnShow;
-  
+
   const MealHistoryScreen({
-    Key? key, 
+    super.key,
     this.refreshOnShow = false,
-  }) : super(key: key);
+  });
 
   @override
-  _MealHistoryScreenState createState() => _MealHistoryScreenState();
+  State<MealHistoryScreen> createState() => _MealHistoryScreenState();
 }
 
-class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindingObserver {
+class _MealHistoryScreenState extends State<MealHistoryScreen>
+    with WidgetsBindingObserver {
+  static const List<String> _koreanWeekdays = ['월', '화', '수', '목', '금', '토', '일'];
+
+  final FoodRepository _foodRepository = FoodRepository();
   List<Meal> _meals = [];
+  String? _documentsDirPath;
+  MealType? _selectedFilter;
   bool _isLoading = true;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    print('MealHistoryScreen - initState 호출'); // 디버그 로그
-    
-    // 초기 로딩 상태 설정
-    _isLoading = true;
-    
-    // 화면이 완전히 로드된 후 데이터 로드
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      print('MealHistoryScreen - 화면 로드 완료, 데이터 불러오기 시작');
       _loadMealHistory();
     });
   }
-  
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    // 로드가 실패했을 때를 대비해 여기서도 로드 시도
-    if (_meals.isEmpty && !_isLoading) {
-      print('MealHistoryScreen - 식사 기록이 비어있어 다시 불러오기 시도');
-      _loadMealHistory();
-    }
-  }
-  
+
   @override
   void didUpdateWidget(MealHistoryScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // 위젯이 업데이트될 때 최신 데이터 로드
     if (widget.refreshOnShow) {
-      print('MealHistoryScreen - didUpdateWidget: refreshOnShow=true'); // 디버그 로그
-      // 상태 초기화 후 데이터 로드
-      setState(() {
-        _isLoading = true;
-      });
       _loadMealHistory();
     }
   }
-  
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // 앱이 다시 활성화될 때 데이터 새로고침
     if (state == AppLifecycleState.resumed) {
-      print('MealHistoryScreen - 앱 활성화 감지: 데이터 새로고침'); // 디버그 로그
       _loadMealHistory();
     }
   }
-  
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -83,164 +65,33 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
   }
 
   Future<void> _loadMealHistory() async {
-    // 필요 시 로딩 중복 실행 허용 (첫 로딩이 실패할 경우)
-    if (_isLoading) {
-      print('이미 로딩 중이지만 계속 진행합니다.'); // 디버그 로그
-    }
-    
     try {
-      setState(() => _isLoading = true);
-      print('식사 기록 불러오기 시작 - ${DateTime.now()}'); // 디버그 로그
-      
-      // 먼저 이전 목록 초기화
-      List<Meal> allMeals = [];
-      Set<int> loadedIds = {}; // 이미 로드된 ID를 추적
-      
-      // 1. SQLite에서 식사 기록 불러오기
-      try {
-        final dbMeals = await DatabaseHelper.instance.getMeals();
-        print('SQLite에서 불러온 식사 기록 수: ${dbMeals.length}'); // 디버그 로그
-        
-        for (final meal in dbMeals) {
-          if (meal.id != null) {
-            loadedIds.add(meal.id!);
-            allMeals.add(meal);
-          } else {
-            print('경고: SQLite에서 ID가 없는 식사 기록 발견'); // 디버그 로그
-            allMeals.add(meal);
-          }
-        }
-      } catch (e) {
-        print('SQLite 식사 기록 불러오기 오류: $e'); // 디버그 로그
+      if (mounted) {
+        setState(() => _isLoading = true);
       }
-      
-      // 2. SharedPreferences에서 식사 기록 불러오기
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        final String? mealsJson = prefs.getString('saved_meals');
-        
-        if (mealsJson != null && mealsJson.isNotEmpty) {
-          print('SharedPreferences 데이터 크기: ${mealsJson.length}'); // 디버그 로그
-          
-          try {
-            final List<dynamic> mealsList = jsonDecode(mealsJson);
-            print('SharedPreferences 파싱된 식사 수: ${mealsList.length}'); // 디버그 로그
-            
-            // 저장된 모든 식사 기록 출력 (디버깅용)
-            for (int i = 0; i < mealsList.length; i++) {
-              try {
-                final meal = mealsList[i];
-                print('SharedPreferences 식사 #$i - ID: ${meal['id'] ?? 'null'}, 이름: ${meal['name'] ?? 'unknown'}');
-              } catch (e) {
-                print('식사 항목 #$i 정보 출력 오류: $e');
-              }
-            }
-            
-            if (mealsList.isNotEmpty) {
-              final localMeals = mealsList.map((map) {
-                try {
-                  return Meal.fromMap(map as Map<String, dynamic>);
-                } catch (e) {
-                  print('개별 식사 항목 파싱 오류: $e');
-                  return null;
-                }
-              }).whereType<Meal>().toList(); // null 값 필터링
-              
-              print('변환된 로컬 식사 기록 수: ${localMeals.length}'); // 디버그 로그
-              
-              // 중복되지 않는 식사 기록만 추가 (ID 기준)
-              for (final localMeal in localMeals) {
-                // ID가 있고 이미 로드된 ID 목록에 있는 경우 건너뜀
-                if (localMeal.id != null && loadedIds.contains(localMeal.id)) {
-                  print('중복 식사 ID 발견: ${localMeal.id}'); // 디버그 로그
-                  continue;
-                }
-                
-                // 새로운 기록 추가
-                allMeals.add(localMeal);
-                print('로컬 저장소에서 식사 추가: ${localMeal.name} (ID: ${localMeal.id})'); // 디버그 로그
-                
-                // ID가 있는 경우 로드된 ID 목록에 추가
-                if (localMeal.id != null) {
-                  loadedIds.add(localMeal.id!);
-                }
-              }
-            }
-          } catch (e) {
-            print('로컬 저장 식사 기록 파싱 오류: $e');
-          }
-        } else {
-          print('SharedPreferences에 저장된 식사 기록 없음'); // 디버그 로그
-        }
-      } catch (e) {
-        print('SharedPreferences 접근 오류: $e');
-      }
-      
-      // 날짜 기준 정렬 (최신순)
-      allMeals.sort((a, b) => b.date.compareTo(a.date));
-      print('정렬 전 전체 식사 수: ${allMeals.length}'); // 디버그 로그
-      
-      // 중복 제거 한번 더 확인 (ID 기준)
-      final uniqueMeals = <Meal>[];
-      final uniqueIds = <int?>{};
-      
-      for (final meal in allMeals) {
-        if (meal.id == null || !uniqueIds.contains(meal.id)) {
-          uniqueMeals.add(meal);
-          if (meal.id != null) {
-            uniqueIds.add(meal.id);
-          }
-        }
-      }
-      
-      print('고유 ID 수: ${uniqueIds.length}, 고유 식사 수: ${uniqueMeals.length}'); // 디버그 로그
-      
-      // 모든 식사의 ID 목록 출력 (디버깅용)
-      String idList = 'ID 목록: ';
-      for (final id in uniqueIds) {
-        idList += '${id ?? 'null'}, ';
-      }
-      print(idList); // 디버그 로그
-      
-      // 화면 갱신
+
+      final results = await Future.wait([
+        _foodRepository.getMealHistory(),
+        _documentsDirPath != null
+            ? Future.value(_documentsDirPath!)
+            : MealImageStorage.getDocumentsDirPath(),
+      ]);
+
+      final meals = results[0] as List<Meal>;
+      final docsDir = results[1] as String;
+
       if (mounted) {
         setState(() {
-          _meals = uniqueMeals;
+          _meals = meals;
+          _documentsDirPath = docsDir;
           _isLoading = false;
         });
       }
-      
-      print('최종 불러온 식사 기록 수: ${uniqueMeals.length} - ${DateTime.now()}'); // 디버그 로그
-      
-      // 이미지 파일 존재 여부 확인
-      _checkImageExistence();
-      
-      // 데이터가 없으면 기본 메시지 설정
-      if (_meals.isEmpty && mounted) {
-        setState(() {
-          _meals = [];
-          _isLoading = false;
-        });
-      }
-      
-    } catch (e) {
-      print('식사 기록 불러오기 오류: $e');
+    } catch (e, stack) {
+      AppLogger.error('식사 기록 불러오기 오류', e, stack);
       if (mounted) {
-        setState(() {
-          _isLoading = false;
-        });
-        _showErrorDialog('식사 기록을 불러오는 중 오류가 발생했습니다: $e');
-      }
-    }
-  }
-  
-  // 이미지 파일 존재 여부 확인
-  void _checkImageExistence() {
-    for (final meal in _meals) {
-      final file = File(meal.imagePath);
-      final exists = file.existsSync();
-      if (!exists) {
-        print('경고: 이미지 파일 없음 - ${meal.imagePath}'); // 디버그 로그
+        setState(() => _isLoading = false);
+        _showErrorDialog('식사 기록을 불러오는 중 오류가 발생했습니다.');
       }
     }
   }
@@ -263,77 +114,207 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
 
   Future<void> _deleteMeal(int id) async {
     try {
-      print('식사 기록 삭제 시작, ID: $id'); // 디버그 로그
-      
-      // SQLite에서 삭제
-      await DatabaseHelper.instance.deleteMeal(id);
-      print('SQLite에서 식사 기록 삭제 완료, ID: $id'); // 디버그 로그
-      
-      // SharedPreferences에서도 삭제
-      await _deleteMealFromLocalStorage(id);
-      
+      await _foodRepository.deleteMeal(id);
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('식사 기록이 삭제되었습니다')),
       );
-      _loadMealHistory();
-    } catch (e) {
-      print('식사 삭제 오류: $e');
-      _showErrorDialog('식사 기록을 삭제하는 중 오류가 발생했습니다.');
+      await _loadMealHistory();
+    } catch (e, stack) {
+      AppLogger.error('식사 삭제 오류', e, stack);
+      if (mounted) {
+        _showErrorDialog('식사 기록을 삭제하는 중 오류가 발생했습니다.');
+      }
     }
   }
-  
-  // SharedPreferences에서 식사 기록 삭제
-  Future<void> _deleteMealFromLocalStorage(int id) async {
-    try {
-      print('로컬 저장소에서 식사 삭제 시작, ID: $id'); // 디버그 로그
-      final prefs = await SharedPreferences.getInstance();
-      final String? mealsJson = prefs.getString('saved_meals');
-      
-      if (mealsJson != null && mealsJson.isNotEmpty) {
-        try {
-          final List<dynamic> mealsList = jsonDecode(mealsJson);
-          print('로컬 저장소 기존 식사 수: ${mealsList.length}'); // 디버그 로그
-          
-          // 해당 ID를 가진 식사 제외
-          final filteredMeals = mealsList.where((meal) {
-            try {
-              final Map<String, dynamic> mealMap = meal as Map<String, dynamic>;
-              return mealMap['id'] != id;
-            } catch (e) {
-              print('식사 항목 파싱 오류 (삭제 중): $e');
-              return true; // 오류 발생 시 해당 항목 유지
-            }
-          }).toList();
-          
-          // 다시 저장
-          await prefs.setString('saved_meals', jsonEncode(filteredMeals));
-          print('로컬 저장소에서 식사 기록 삭제 완료, ID: $id');
-          print('로컬 저장소 남은 식사 수: ${filteredMeals.length}'); // 디버그 로그
-        } catch (e) {
-          print('로컬 저장소 데이터 파싱 오류 (삭제 중): $e');
-        }
-      } else {
-        print('로컬 저장소에 저장된 식사 기록 없음'); // 디버그 로그
-      }
-    } catch (e) {
-      print('로컬 저장소에서 식사 삭제 오류: $e');
-      // 에러가 발생해도 앱 실행은 계속되도록 예외를 삼킴
+
+  Future<void> _editMeal(Meal meal) async {
+    if (meal.id == null) return;
+
+    MealType selectedMealType = meal.mealType;
+    final memoController = TextEditingController(text: meal.memo);
+
+    final result = await showModalBottomSheet<({MealType mealType, String memo})>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+            return Container(
+              padding: EdgeInsets.fromLTRB(24, 16, 24, 24 + bottomInset),
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 40,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.grey.shade300,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    Text(
+                      '식사 기록 수정',
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w800,
+                          ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      meal.name,
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            color: AppColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    const SizedBox(height: 20),
+                    const Text(
+                      '끼니 구분',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: MealType.values.map((type) {
+                        final isSelected = selectedMealType == type;
+                        return ChoiceChip(
+                          label: Text(type.label),
+                          selected: isSelected,
+                          onSelected: (_) {
+                            setSheetState(() {
+                              selectedMealType = type;
+                            });
+                          },
+                          selectedColor: AppColors.primary,
+                          backgroundColor: AppColors.background,
+                          labelStyle: TextStyle(
+                            color: isSelected ? Colors.white : AppColors.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 20),
+                    const Text(
+                      '메모',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: memoController,
+                      maxLength: 150,
+                      maxLines: 3,
+                      decoration: InputDecoration(
+                        hintText: '식사에 대한 메모를 입력하세요',
+                        hintStyle: TextStyle(color: Colors.grey.shade400, fontSize: 14),
+                        filled: true,
+                        fillColor: AppColors.background,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(16),
+                          borderSide: BorderSide.none,
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 14,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(sheetContext, (
+                            mealType: selectedMealType,
+                            memo: memoController.text.trim(),
+                          ));
+                        },
+                        icon: const Icon(Icons.check_rounded),
+                        label: const Text('수정 저장'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    memoController.dispose();
+
+    if (result != null) {
+      final updatedMeal = meal.copyWith(
+        mealType: result.mealType,
+        memo: result.memo,
+      );
+      await _foodRepository.updateMeal(updatedMeal);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('식사 기록이 수정되었습니다')),
+      );
+      await _loadMealHistory();
     }
+  }
+
+  List<Meal> get _filteredMeals {
+    if (_selectedFilter == null) return _meals;
+    return _meals.where((meal) => meal.mealType == _selectedFilter).toList();
+  }
+
+  String _formatDateHeader(DateTime date) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final target = DateTime(date.year, date.month, date.day);
+    final diffDays = today.difference(target).inDays;
+
+    if (diffDays == 0) return '오늘';
+    if (diffDays == 1) return '어제';
+    final weekday = _koreanWeekdays[date.weekday - 1];
+    return '${DateFormat('yyyy.MM.dd').format(date)} ($weekday)';
+  }
+
+  Color _scoreBadgeColor(double score) {
+    if (score >= 0.8) return AppColors.secondary;
+    if (score >= 0.6) return const Color(0xFFD97706);
+    return AppColors.error;
   }
 
   @override
   Widget build(BuildContext context) {
-    // 상태 표시줄 높이 가져오기
-    final double statusBarHeight = MediaQuery.of(context).padding.top;
-    // AppBar 높이 가져오기 (기본값 사용)
-    const double appBarHeight = kToolbarHeight;
+    final summary = WeeklyDietSummary.fromMeals(_meals);
+    final filteredMeals = _filteredMeals;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle.dark, // AppBar가 밝으므로 어두운 아이콘
+      value: SystemUiOverlayStyle.dark,
       child: Scaffold(
         extendBodyBehindAppBar: true,
         appBar: AppBar(
-          backgroundColor: Colors.white.withOpacity(0.85),
+          backgroundColor: Colors.white.withValues(alpha: 0.85),
           elevation: 0,
           flexibleSpace: ClipRRect(
             child: BackdropFilter(
@@ -356,8 +337,8 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
               colors: [
-                Color(0xFFF0FDF8), // Light mint default
-                Color(0xFFF8F9FB), // Background default
+                Color(0xFFF0FDF8),
+                Color(0xFFF8F9FB),
               ],
               stops: [0.0, 0.4],
             ),
@@ -365,65 +346,192 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
           child: SafeArea(
             bottom: false,
             child: _isLoading
-                ? const Center(child: CircularProgressIndicator(color: Color(0xFF00BFA5)))
-                : _meals.isEmpty
-                    ? Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.restaurant_menu_rounded, size: 80, color: Colors.grey.shade300),
-                            const SizedBox(height: 16),
-                            Text(
-                              '아직 기록된 식사가 없습니다',
-                              style: TextStyle(fontSize: 18, color: Colors.grey.shade600, fontWeight: FontWeight.w600),
+                ? const Center(
+                    child: CircularProgressIndicator(color: AppColors.primary),
+                  )
+                : RefreshIndicator(
+                    onRefresh: _loadMealHistory,
+                    color: AppColors.primary,
+                    child: _meals.isEmpty
+                        ? _buildEmptyState()
+                        : ListView(
+                            padding: const EdgeInsets.fromLTRB(16, 16, 16, 40),
+                            physics: const AlwaysScrollableScrollPhysics(
+                              parent: BouncingScrollPhysics(),
                             ),
-                          ],
-                        ),
-                      )
-                    : ListView.builder(
-                        padding: const EdgeInsets.only(top: 16, bottom: 40),
-                        physics: const BouncingScrollPhysics(),
-                        itemCount: _meals.length,
-                        itemBuilder: (context, index) {
-                          final meal = _meals[index];
-                          return _buildMealCard(meal);
-                        },
-                      ),
+                            children: [
+                              WeeklyDietSummaryCard(
+                                summary: summary,
+                                compact: false,
+                              ),
+                              const SizedBox(height: 16),
+                              _buildFilterChips(),
+                              const SizedBox(height: 8),
+                              if (filteredMeals.isEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: 48),
+                                  child: Center(
+                                    child: Text(
+                                      '${_selectedFilter?.label ?? ''} 기록이 아직 없습니다',
+                                      style: TextStyle(
+                                        fontSize: 15,
+                                        color: Colors.grey.shade600,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              else
+                                ..._buildGroupedMealWidgets(filteredMeals),
+                            ],
+                          ),
+                  ),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildMealCard(Meal meal) {
-    // 이미지 존재 확인
-    bool imageExists = false;
-    bool hasImageData = meal.imageData != null && meal.imageData!.isNotEmpty;
-    
-    // 파일 존재 확인 (imageData가 없는 경우)
-    if (!hasImageData && meal.imagePath.isNotEmpty) {
-      try {
-        final file = File(meal.imagePath);
-        imageExists = file.existsSync();
-        if (!imageExists) {
-          print('이미지 파일을 찾을 수 없음: ${meal.imagePath}');
-        }
-      } catch (e) {
-        print('이미지 파일 확인 오류: $e');
+  Widget _buildEmptyState() {
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(
+        parent: BouncingScrollPhysics(),
+      ),
+      children: [
+        SizedBox(
+          height: MediaQuery.of(context).size.height * 0.65,
+          child: Center(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  Icons.restaurant_menu_rounded,
+                  size: 80,
+                  color: Colors.grey.shade300,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  '아직 기록된 식사가 없습니다',
+                  style: TextStyle(
+                    fontSize: 18,
+                    color: Colors.grey.shade600,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '식단 추천 후 음식을 저장하면 주간 식단을 관리할 수 있어요',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: Colors.grey.shade500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildFilterChips() {
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      physics: const BouncingScrollPhysics(),
+      child: Row(
+        children: [
+          _buildFilterChip(
+            label: '전체 (${_meals.length})',
+            selected: _selectedFilter == null,
+            onTap: () => setState(() => _selectedFilter = null),
+          ),
+          ...MealType.values.map((type) {
+            final count = _meals.where((m) => m.mealType == type).length;
+            return Padding(
+              padding: const EdgeInsets.only(left: 8),
+              child: _buildFilterChip(
+                label: '${type.label} ($count)',
+                selected: _selectedFilter == type,
+                onTap: () => setState(() => _selectedFilter = type),
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFilterChip({
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return ChoiceChip(
+      label: Text(label),
+      selected: selected,
+      onSelected: (_) => onTap(),
+      selectedColor: AppColors.primary,
+      backgroundColor: Colors.white,
+      labelStyle: TextStyle(
+        color: selected ? Colors.white : AppColors.textPrimary,
+        fontSize: 13,
+        fontWeight: FontWeight.w600,
+      ),
+      side: BorderSide(
+        color: selected ? AppColors.primary : Colors.grey.shade200,
+      ),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+      ),
+    );
+  }
+
+  List<Widget> _buildGroupedMealWidgets(List<Meal> meals) {
+    final widgets = <Widget>[];
+    String? lastDateKey;
+
+    for (final meal in meals) {
+      final dateKey = DateFormat('yyyy-MM-dd').format(meal.date);
+      if (dateKey != lastDateKey) {
+        lastDateKey = dateKey;
+        widgets.add(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 16, 4, 8),
+            child: Text(
+              _formatDateHeader(meal.date),
+              style: const TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w700,
+                color: AppColors.secondary,
+              ),
+            ),
+          ),
+        );
       }
+      widgets.add(_buildMealCard(meal));
     }
-    
-    // 이미지를 보여줄 수 있는지 여부
-    bool canShowImage = hasImageData || imageExists;
+
+    return widgets;
+  }
+
+  Widget _buildMealCard(Meal meal) {
+    final File? resolvedImageFile = _documentsDirPath != null
+        ? MealImageStorage.resolveImageFileSync(
+            meal.imagePath,
+            documentsDirPath: _documentsDirPath!,
+          )
+        : null;
+    final bool hasLegacyBlob = meal.imageData != null && meal.imageData!.isNotEmpty;
+    final bool canShowImage = resolvedImageFile != null || hasLegacyBlob;
 
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      margin: const EdgeInsets.only(bottom: 16),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(24),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.04),
+            color: Colors.black.withValues(alpha: 0.04),
             blurRadius: 20,
             offset: const Offset(0, 8),
           ),
@@ -432,7 +540,6 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 이미지 영역 - GestureDetector로 감싸기
           GestureDetector(
             onTap: canShowImage
                 ? () {
@@ -440,8 +547,10 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
                       context,
                       MaterialPageRoute(
                         builder: (context) => PhotoViewerScreen(
-                          imageData: hasImageData ? Uint8List.fromList(meal.imageData!) : null,
-                          imagePath: !hasImageData && imageExists ? meal.imagePath : null,
+                          imagePath: resolvedImageFile?.path,
+                          imageData: resolvedImageFile == null && hasLegacyBlob
+                              ? Uint8List.fromList(meal.imageData!)
+                              : null,
                         ),
                       ),
                     );
@@ -452,132 +561,248 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
                 ClipRRect(
                   borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
                   child: SizedBox(
-                    height: 200,
+                    height: 190,
                     width: double.infinity,
-                    child: hasImageData
-                      ? Image.memory(
-                          Uint8List.fromList(meal.imageData!),
-                          fit: BoxFit.cover,
-                          errorBuilder: (context, error, stackTrace) => _buildImagePlaceholder(),
-                        )
-                      : imageExists
+                    child: resolvedImageFile != null
                         ? Image.file(
-                            File(meal.imagePath),
+                            resolvedImageFile,
                             fit: BoxFit.cover,
-                            errorBuilder: (context, error, stackTrace) => _buildImagePlaceholder(),
+                            errorBuilder: (context, error, stackTrace) =>
+                                _buildImagePlaceholder(),
                           )
-                        : _buildImagePlaceholder(),
+                        : hasLegacyBlob
+                            ? Image.memory(
+                                Uint8List.fromList(meal.imageData!),
+                                fit: BoxFit.cover,
+                                errorBuilder: (context, error, stackTrace) =>
+                                    _buildImagePlaceholder(),
+                              )
+                            : _buildImagePlaceholder(),
                   ),
                 ),
-                // 날짜 뱃지
                 Positioned(
-                  top: 16,
-                  left: 16,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withOpacity(0.6),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: Colors.white.withOpacity(0.2)),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.2),
-                          blurRadius: 8,
-                        )
-                      ]
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.calendar_today_rounded, size: 14, color: Colors.white),
-                        const SizedBox(width: 6),
-                        Text(
-                          DateFormat('yyyy.MM.dd').format(meal.date),
-                          style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
+                  top: 14,
+                  left: 14,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
                         ),
-                      ],
-                    ),
+                        decoration: BoxDecoration(
+                          color: AppColors.primary.withValues(alpha: 0.92),
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: Text(
+                          meal.mealType.label,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.58),
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: Text(
+                          DateFormat('HH:mm').format(meal.date),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
+                if (meal.compatibilityScore != null)
+                  Positioned(
+                    top: 14,
+                    right: 14,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _scoreBadgeColor(meal.compatibilityScore!)
+                            .withValues(alpha: 0.92),
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.verified_rounded,
+                            size: 13,
+                            color: Colors.white,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '적합도 ${(meal.compatibilityScore! * 100).round()}%',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
-          
-          // 내용 영역
           Padding(
             padding: const EdgeInsets.all(20.0),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Expanded(
                       child: Text(
                         meal.name,
                         style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: -0.5,
-                        ),
-                        maxLines: 1,
+                              fontWeight: FontWeight.bold,
+                              letterSpacing: -0.5,
+                            ),
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
                     IconButton(
-                      icon: const Icon(Icons.delete_outline_rounded, color: Color(0xFFE57373)),
+                      icon: const Icon(
+                        Icons.edit_outlined,
+                        color: AppColors.secondary,
+                        size: 20,
+                      ),
+                      onPressed: () => _editMeal(meal),
+                      tooltip: '끼니/메모 수정',
+                    ),
+                    IconButton(
+                      icon: const Icon(
+                        Icons.delete_outline_rounded,
+                        color: AppColors.error,
+                        size: 22,
+                      ),
                       onPressed: () => _confirmDelete(meal),
                       tooltip: '삭제',
                     ),
                   ],
                 ),
-                const SizedBox(height: 8),
+                if (meal.memo.trim().isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF0FDF8),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: AppColors.primary.withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Icon(
+                          Icons.sticky_note_2_outlined,
+                          size: 16,
+                          color: AppColors.secondary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            meal.memo,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AppColors.textPrimary,
+                              height: 1.4,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
                 Text(
                   meal.description,
                   style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: Colors.grey.shade700,
-                    height: 1.5,
-                  ),
+                        color: Colors.grey.shade700,
+                        height: 1.5,
+                      ),
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                 ),
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 16),
-                  child: Divider(height: 1),
-                ),
-                const Text(
-                  '고려한 건강 상태',
-                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: Colors.grey),
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8.0,
-                  runSpacing: 8.0,
-                  children: meal.healthConditions
-                      .map((condition) => Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                if (meal.healthConditions.isNotEmpty) ...[
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Divider(height: 1),
+                  ),
+                  const Text(
+                    '고려한 건강 상태',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      fontSize: 12,
+                      color: Colors.grey,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8.0,
+                    runSpacing: 8.0,
+                    children: meal.healthConditions
+                        .map(
+                          (condition) => Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
                             decoration: BoxDecoration(
-                              color: const Color(0xFFE0F2F1),
+                              color: AppColors.chipBackground,
                               borderRadius: BorderRadius.circular(12),
                               border: Border.all(color: const Color(0xFFB2DFDB)),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(Icons.health_and_safety_rounded, size: 14, color: Color(0xFF00897B)),
+                                const Icon(
+                                  Icons.health_and_safety_rounded,
+                                  size: 13,
+                                  color: AppColors.secondary,
+                                ),
                                 const SizedBox(width: 4),
                                 Text(
                                   condition,
                                   style: const TextStyle(
-                                    color: Color(0xFF00897B),
+                                    color: AppColors.secondary,
                                     fontSize: 12,
                                     fontWeight: FontWeight.bold,
                                   ),
                                 ),
                               ],
                             ),
-                          ))
-                      .toList(),
-                ),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
               ],
             ),
           ),
@@ -588,7 +813,7 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
 
   Widget _buildImagePlaceholder() {
     return Container(
-      color: const Color(0xFFF8F9FB),
+      color: AppColors.background,
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
@@ -596,7 +821,10 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
           const SizedBox(height: 8),
           Text(
             '이미지 없음',
-            style: TextStyle(color: Colors.grey.shade500, fontWeight: FontWeight.w500),
+            style: TextStyle(
+              color: Colors.grey.shade500,
+              fontWeight: FontWeight.w500,
+            ),
           ),
         ],
       ),
@@ -604,6 +832,7 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
   }
 
   void _confirmDelete(Meal meal) {
+    if (meal.id == null) return;
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
@@ -625,4 +854,4 @@ class _MealHistoryScreenState extends State<MealHistoryScreen> with WidgetsBindi
       ),
     );
   }
-} 
+}
