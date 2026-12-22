@@ -1,19 +1,66 @@
 import 'dart:convert';
-import 'package:dio/dio.dart';
-import 'package:image_picker/image_picker.dart';
 import 'dart:io';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
-import '../models/meal.dart';
 import 'dart:ui' as ui;
-import 'dart:typed_data';
+import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
-import '../utils/logger.dart';
 import '../models/food_analysis_result.dart';
+import '../utils/logger.dart';
 import 'prompt_config.dart';
 
 class FoodRecognitionService {
   static final FoodRecognitionService _instance = FoodRecognitionService._internal();
   factory FoodRecognitionService() => _instance;
+
+  static const String modelId = 'gemini-3.5-flash-lite';
+  static const String thinkingLevel = 'LOW';
+  static const double _inputPricePerMillion = 0.30;
+  static const double _cachedInputPricePerMillion = 0.03;
+  static const double _outputPricePerMillion = 2.50;
+
+  static const Map<String, dynamic> responseSchema = {
+    'type': 'OBJECT',
+    'properties': {
+      'recognized_food': {
+        'type': 'STRING',
+        'description': '인식된 주 요리 음식 이름',
+      },
+      'evaluation': {
+        'type': 'STRING',
+        'description': '건강 상태를 고려한 전반적인 평가 (객관적이고 과학적인 근거 기반)',
+      },
+      'recommendations': {
+        'type': 'ARRAY',
+        'description': '건강 상태에 적합한 추천 음식 목록 (인식된 음식 이름만 포함)',
+        'items': {
+          'type': 'OBJECT',
+          'properties': {
+            'name': {
+              'type': 'STRING',
+              'description': '추천 음식 이름',
+            },
+            'description': {
+              'type': 'STRING',
+              'description': '왜 이 음식이 추천되는지 설명 (객관적이고 과학적인 근거 기반)',
+            },
+            'compatibilityScore': {
+              'type': 'NUMBER',
+              'description': '0.0에서 1.0 사이의 적합도 점수',
+            },
+            'source': {
+              'type': 'STRING',
+              'description': "검증 가능한 공식 출처 URL 또는 '출처 정보 없음'",
+            },
+          },
+          'required': ['name', 'description', 'compatibilityScore', 'source'],
+          'propertyOrdering': ['name', 'description', 'compatibilityScore', 'source'],
+        },
+      },
+    },
+    'required': ['recognized_food', 'evaluation', 'recommendations'],
+    'propertyOrdering': ['recognized_food', 'evaluation', 'recommendations'],
+  };
   
   final Dio _dio = Dio();
 
@@ -34,7 +81,8 @@ class FoodRecognitionService {
     ));
   }
   
-  final String baseUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent';
+  final String baseUrl =
+      'https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent';
   
   // Get platform specific locale
   String get currentLanguageCode {
@@ -68,6 +116,29 @@ class FoodRecognitionService {
   
   String get apiUrl => '$baseUrl?key=$apiKey';
 
+  @visibleForTesting
+  Map<String, dynamic> buildRequestPayload(String promptText, String base64Image) {
+    return {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            { "text": promptText },
+            { "inline_data": { "mime_type": "image/jpeg", "data": base64Image } }
+          ]
+        }
+      ],
+      "generationConfig": {
+        "maxOutputTokens": 8192,
+        "responseMimeType": "application/json",
+        "responseSchema": responseSchema,
+        "thinkingConfig": {
+          "thinkingLevel": thinkingLevel,
+        },
+      },
+    };
+  }
+
   Future<List<FoodRecommendation>> recognizeFoodAndGetRecommendations(
     File imageFile,
     List<String> healthConditions,
@@ -93,35 +164,25 @@ class FoodRecognitionService {
           : healthConditions.join(', ');
       
       final promptText = FoodRecognitionPrompts.foodAnalysisPrompt(healthConditionsText, langInstruction);
+      final payload = buildRequestPayload(promptText, base64Image);
 
-      final payload = {
-        "contents": [
-          {
-            "role": "user",
-            "parts": [
-              { "text": promptText },
-              { "inline_data": { "mime_type": "image/jpeg", "data": base64Image } }
-            ]
-          }
-        ],
-        "generationConfig": {
-          "temperature": 0.4,
-          "topK": 32,
-          "topP": 0.95,
-          "maxOutputTokens": 8192,
-        },
-      };
-
-      AppLogger.info('Calling Gemini API via Dio... (Language: $langCode)');
+      AppLogger.info(
+        'Calling Gemini API ($modelId, thinkingLevel: $thinkingLevel) via Dio... (Language: $langCode)',
+      );
+      final stopwatch = Stopwatch()..start();
       
       final response = await _dio.post(
         apiUrl,
         data: payload,
         options: Options(headers: { 'Content-Type': 'application/json' }),
       );
+      stopwatch.stop();
 
       if (response.statusCode == 200) {
-        return _parseFullGeminiResponse(response.data);
+        return parseGeminiResponse(
+          response.data,
+          elapsedMs: stopwatch.elapsedMilliseconds,
+        );
       } else {
         AppLogger.error('API Call Failed: ${response.statusCode} - ${response.data}');
         
@@ -152,8 +213,56 @@ class FoodRecognitionService {
     }
   }
 
-  FoodAnalysisResult _parseFullGeminiResponse(Map<String, dynamic> response) {
+  @visibleForTesting
+  String? formatUsageMetadata(Map<String, dynamic> response, {int? elapsedMs}) {
+    final usage = response['usageMetadata'];
+    if (usage is! Map) {
+      return null;
+    }
+
+    final int promptTokens = (usage['promptTokenCount'] as num?)?.toInt() ?? 0;
+    final int candidatesTokens = (usage['candidatesTokenCount'] as num?)?.toInt() ?? 0;
+    final int thoughtsTokens = (usage['thoughtsTokenCount'] as num?)?.toInt() ?? 0;
+    final int cachedTokens = (usage['cachedContentTokenCount'] as num?)?.toInt() ?? 0;
+    final int totalTokens = (usage['totalTokenCount'] as num?)?.toInt() ??
+        (promptTokens + candidatesTokens + thoughtsTokens);
+
+    final int uncachedPromptTokens =
+        promptTokens > cachedTokens ? promptTokens - cachedTokens : 0;
+    final int billedOutputTokens = candidatesTokens + thoughtsTokens;
+    final double estimatedCostUsd =
+        (uncachedPromptTokens / 1000000.0) * _inputPricePerMillion +
+        (cachedTokens / 1000000.0) * _cachedInputPricePerMillion +
+        (billedOutputTokens / 1000000.0) * _outputPricePerMillion;
+
+    final String latencyPart = elapsedMs != null ? ', latency: ${elapsedMs}ms' : '';
+    return 'Gemini Usage ($modelId / $thinkingLevel) - '
+        'prompt: $promptTokens, '
+        'output: $candidatesTokens, '
+        'thoughts: $thoughtsTokens, '
+        'cached: $cachedTokens, '
+        'total: $totalTokens, '
+        'estCost: \$${estimatedCostUsd.toStringAsFixed(6)}'
+        '$latencyPart';
+  }
+
+  void _logUsageMetadata(Map<String, dynamic> response, {int? elapsedMs}) {
+    final summary = formatUsageMetadata(response, elapsedMs: elapsedMs);
+    if (summary != null) {
+      AppLogger.info(summary);
+    } else {
+      AppLogger.warning('Gemini API usageMetadata not found in response');
+    }
+  }
+
+  @visibleForTesting
+  FoodAnalysisResult parseGeminiResponse(
+    Map<String, dynamic> response, {
+    int? elapsedMs,
+  }) {
     try {
+      _logUsageMetadata(response, elapsedMs: elapsedMs);
+
       if (response['candidates'] == null || 
           response['candidates'].isEmpty || 
           response['candidates'][0]['content'] == null) {
@@ -168,25 +277,33 @@ class FoodRecognitionService {
         );
       }
 
-      final String content = response['candidates'][0]['content']['parts'][0]['text'];
+      final List<dynamic> parts =
+          (response['candidates'][0]['content']['parts'] as List<dynamic>?) ?? [];
+      final String content = parts
+          .where((part) => part is Map && part['thought'] != true && part['text'] != null)
+          .map((part) => part['text'].toString())
+          .join('\n');
       AppLogger.info('Response Content Length: ${content.length}');
 
-      // Extract JSON
-      final RegExp jsonRegExp = RegExp(r'```(json)?\s*(\{.*?\})\s*```', dotAll: true);
+      // Extract JSON (direct JSON first for Structured Outputs, fenced block fallback)
+      final String trimmedContent = content.trim();
       String jsonString;
-      final match = jsonRegExp.firstMatch(content);
 
-      if (match != null) {
-        jsonString = match.group(2)!;
-      } else if (content.trim().startsWith('{') && content.trim().endsWith('}')) {
-        jsonString = content.trim();
+      if (trimmedContent.startsWith('{') && trimmedContent.endsWith('}')) {
+        jsonString = trimmedContent;
       } else {
-        AppLogger.warning('Could not find JSON in response');
-        return FoodAnalysisResult(
-          recognizedFood: '오류',
-          evaluation: 'API 응답에서 JSON 데이터를 추출하지 못했습니다.',
-          recommendations: [],
-        );
+        final RegExp jsonRegExp = RegExp(r'```(json)?\s*(\{.*?\})\s*```', dotAll: true);
+        final match = jsonRegExp.firstMatch(trimmedContent);
+        if (match != null) {
+          jsonString = match.group(2)!;
+        } else {
+          AppLogger.warning('Could not find JSON in response');
+          return FoodAnalysisResult(
+            recognizedFood: '오류',
+            evaluation: 'API 응답에서 JSON 데이터를 추출하지 못했습니다.',
+            recommendations: [],
+          );
+        }
       }
 
       final Map<String, dynamic> jsonResponse = jsonDecode(jsonString);
