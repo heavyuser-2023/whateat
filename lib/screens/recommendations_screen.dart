@@ -7,9 +7,11 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/food_analysis_result.dart';
 import '../models/meal.dart';
 import '../repositories/food_repository.dart';
+import '../services/diet_pdf_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/logger.dart';
 import '../utils/meal_image_storage.dart';
+import '../utils/share_helper.dart';
 import '../widgets/google_banner_ad.dart';
 import 'meal_history_screen.dart';
 
@@ -31,6 +33,7 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
   final FoodRepository _foodRepository = FoodRepository();
   bool _isLoading = true;
   bool _isSaving = false;
+  bool _isSharingPdf = false;
   bool _hasError = false;
   String _errorMessage = '';
   List<FoodRecommendation> _recommendations = [];
@@ -393,10 +396,53 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     _analyzeFood();
   }
 
+  Future<void> _shareAnalysisPdf() async {
+    if (_isSharingPdf || _isLoading || _hasError) return;
+    setState(() => _isSharingPdf = true);
+
+    try {
+      final result = FoodAnalysisResult(
+        recognizedFood: _recognizedFood,
+        evaluation: _evaluation,
+        recommendations: _recommendations,
+      );
+
+      final pdfBytes = await DietPdfService.generateAnalysisResultPdf(
+        analysisResult: result,
+        healthConditions: widget.healthConditions,
+        imageFile: widget.imageFile,
+        selectedFoodNames: _selectedFoodNames,
+      );
+      final pdfFile = await DietPdfService.savePdfToTempFile(
+        pdfBytes,
+        filePrefix: 'whateat_analysis',
+      );
+      if (!mounted) return;
+
+      await shareFileWithOrigin(
+        context,
+        file: pdfFile,
+        mimeType: 'application/pdf',
+        subject: 'What Eat AI 음식 분석 결과',
+        text: 'What Eat AI 맞춤 음식 분석 PDF 리포트입니다.',
+      );
+    } catch (e) {
+      AppLogger.error('분석 결과 PDF 공유 오류', e);
+      if (mounted) {
+        _showErrorDialog('PDF 리포트를 만드는 중 오류가 발생했습니다: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isSharingPdf = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final bool canSave =
         !_isLoading && !_hasError && _recommendations.isNotEmpty && _selectedFoodNames.isNotEmpty;
+    final bool canSharePdf = !_isLoading && !_hasError;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.dark,
@@ -420,6 +466,21 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
             style: TextStyle(fontWeight: FontWeight.bold),
           ),
           actions: [
+            if (canSharePdf)
+              IconButton(
+                icon: _isSharingPdf
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: AppColors.primary,
+                        ),
+                      )
+                    : const Icon(Icons.picture_as_pdf_rounded),
+                onPressed: _isSharingPdf ? null : _shareAnalysisPdf,
+                tooltip: '분석 결과 PDF 공유',
+              ),
             IconButton(
               icon: const Icon(Icons.history_rounded),
               onPressed: _viewMealHistory,

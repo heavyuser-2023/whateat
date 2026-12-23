@@ -1,14 +1,19 @@
 import 'dart:io';
 import 'dart:ui' as ui;
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
+import 'package:share_plus/share_plus.dart';
 import '../models/diet_summary.dart';
 import '../models/meal.dart';
 import '../repositories/food_repository.dart';
+import '../services/diet_pdf_service.dart';
+import '../services/meal_backup_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/logger.dart';
 import '../utils/meal_image_storage.dart';
+import '../utils/share_helper.dart';
 import '../widgets/photo_viewer_screen.dart';
 import '../widgets/weekly_diet_summary_card.dart';
 
@@ -32,7 +37,9 @@ class _MealHistoryScreenState extends State<MealHistoryScreen>
   List<Meal> _meals = [];
   String? _documentsDirPath;
   MealType? _selectedFilter;
+  BackupReminderStatus? _backupReminder;
   bool _isLoading = true;
+  bool _isBusyAction = false;
 
   @override
   void initState() {
@@ -79,11 +86,13 @@ class _MealHistoryScreenState extends State<MealHistoryScreen>
 
       final meals = results[0] as List<Meal>;
       final docsDir = results[1] as String;
+      final reminder = await MealBackupService.getBackupReminderStatus(meals);
 
       if (mounted) {
         setState(() {
           _meals = meals;
           _documentsDirPath = docsDir;
+          _backupReminder = reminder;
           _isLoading = false;
         });
       }
@@ -110,6 +119,511 @@ class _MealHistoryScreenState extends State<MealHistoryScreen>
         ],
       ),
     );
+  }
+
+  Future<T?> _runWithProgressDialog<T>(
+    String message,
+    Future<T> Function() action,
+  ) async {
+    if (_isBusyAction) return null;
+    setState(() => _isBusyAction = true);
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          content: Row(
+            children: [
+              const SizedBox(
+                width: 24,
+                height: 24,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.6,
+                  color: AppColors.primary,
+                ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Text(
+                  message,
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    try {
+      return await action();
+    } finally {
+      if (mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+        setState(() => _isBusyAction = false);
+      }
+    }
+  }
+
+  Future<void> _showBackupRestoreSheet() async {
+    final lastBackupAt = await MealBackupService.getLastBackupAt();
+    if (!mounted) return;
+
+    final lastBackupLabel = lastBackupAt != null
+        ? '마지막 백업: ${DateFormat('yyyy.MM.dd HH:mm').format(lastBackupAt)}'
+        : '아직 백업한 기록이 없습니다';
+
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        return Container(
+          padding: EdgeInsets.fromLTRB(
+            24,
+            16,
+            24,
+            24 + MediaQuery.of(sheetContext).padding.bottom,
+          ),
+          decoration: const BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                '식사 기록 백업 및 복원',
+                style: Theme.of(sheetContext).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '$lastBackupLabel · 현재 기록 ${_meals.length}건',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Colors.grey.shade600,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const SizedBox(height: 20),
+              _buildSheetActionTile(
+                icon: Icons.upload_file_rounded,
+                iconBgColor: const Color(0xFFE0F2F1),
+                iconColor: AppColors.secondary,
+                title: '백업 파일 저장 (.zip)',
+                subtitle: '모든 식사 기록과 사진을 ZIP으로 묶어 iCloud Drive·파일 앱 등에 저장합니다',
+                enabled: _meals.isNotEmpty,
+                onTap: () => Navigator.pop(sheetContext, 'export'),
+              ),
+              const SizedBox(height: 12),
+              _buildSheetActionTile(
+                icon: Icons.download_for_offline_rounded,
+                iconBgColor: const Color(0xFFE8F5E9),
+                iconColor: const Color(0xFF2E7D32),
+                title: '백업 파일에서 복원 (.zip)',
+                subtitle: '기존 기록은 유지하고 중복 없이 새 기록과 사진만 안전하게 복원합니다',
+                enabled: true,
+                onTap: () => Navigator.pop(sheetContext, 'restore'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    if (action == 'export') {
+      await _exportBackupZip();
+    } else if (action == 'restore') {
+      await _restoreFromBackupZip();
+    }
+  }
+
+  Widget _buildSheetActionTile({
+    required IconData icon,
+    required Color iconBgColor,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    required bool enabled,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: enabled ? AppColors.background : Colors.grey.shade100,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        onTap: enabled ? onTap : null,
+        borderRadius: BorderRadius.circular(18),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: enabled ? iconBgColor : Colors.grey.shade200,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Icon(
+                  icon,
+                  color: enabled ? iconColor : Colors.grey.shade400,
+                  size: 24,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        color: enabled
+                            ? AppColors.textPrimary
+                            : Colors.grey.shade500,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: enabled
+                            ? Colors.grey.shade600
+                            : Colors.grey.shade400,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                color: enabled ? Colors.grey.shade500 : Colors.grey.shade300,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _exportBackupZip() async {
+    if (_meals.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('백업할 식사 기록이 없습니다')),
+      );
+      return;
+    }
+
+    try {
+      final exportResult = await _runWithProgressDialog(
+        '식사 기록과 사진을 백업 파일로 압축하고 있습니다...',
+        () => MealBackupService.exportBackupZipFile(
+          _meals,
+          documentsDirPath: _documentsDirPath,
+        ),
+      );
+      if (exportResult == null || !mounted) return;
+
+      final dateLabel = DateFormat('yyyy.MM.dd').format(DateTime.now());
+      final shareResult = await shareFileWithOrigin(
+        context,
+        file: exportResult.file,
+        mimeType: 'application/zip',
+        subject: 'What Eat 식단 백업 ($dateLabel)',
+        text: 'What Eat 식사 기록 ${exportResult.mealCount}건(사진 ${exportResult.imageCount}장) 백업 파일입니다.',
+      );
+
+      if (shareResult.status != ShareResultStatus.dismissed) {
+        await MealBackupService.markBackupCompleted(
+          mealCount: exportResult.mealCount,
+        );
+        final updatedReminder =
+            await MealBackupService.getBackupReminderStatus(_meals);
+        if (!mounted) return;
+        setState(() {
+          _backupReminder = updatedReminder;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '백업 완료: 식사 ${exportResult.mealCount}건, 사진 ${exportResult.imageCount}장',
+            ),
+          ),
+        );
+      }
+    } catch (e, stack) {
+      AppLogger.error('백업 ZIP 생성/공유 오류', e, stack);
+      if (mounted) {
+        _showErrorDialog('백업 파일을 만드는 중 오류가 발생했습니다: $e');
+      }
+    }
+  }
+
+  Future<void> _restoreFromBackupZip() async {
+    try {
+      final picked = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['zip'],
+        withData: true,
+      );
+      if (picked == null || picked.files.isEmpty) return;
+
+      final selectedFile = picked.files.single;
+      Uint8List? zipBytes = selectedFile.bytes;
+      if (zipBytes == null && selectedFile.path != null) {
+        zipBytes = await File(selectedFile.path!).readAsBytes();
+      }
+      if (zipBytes == null || zipBytes.isEmpty) {
+        if (mounted) {
+          _showErrorDialog('선택한 백업 파일을 읽을 수 없습니다.');
+        }
+        return;
+      }
+
+      final docsDir =
+          _documentsDirPath ?? await MealImageStorage.getDocumentsDirPath();
+
+      final restoreResult = await _runWithProgressDialog(
+        '백업 파일에서 식사 기록과 사진을 복원하고 있습니다...',
+        () => MealBackupService.restoreFromBackupZipBytes(
+          zipBytes!,
+          existingMeals: _meals,
+          documentsDirPath: docsDir,
+          insertMeal: _foodRepository.saveMeal,
+        ),
+      );
+      if (restoreResult == null || !mounted) return;
+
+      await _loadMealHistory();
+      if (!mounted) return;
+
+      showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: const Text('백업 복원 완료'),
+          content: Text(
+            '총 ${restoreResult.totalInBackupCount}건 중\n'
+            '• 새로 복원된 식사: ${restoreResult.restoredMealsCount}건\n'
+            '• 복원된 사진: ${restoreResult.restoredImagesCount}장\n'
+            '• 중복으로 건너뜀: ${restoreResult.skippedDuplicatesCount}건',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('확인'),
+            ),
+          ],
+        ),
+      );
+    } on FormatException catch (e) {
+      if (mounted) {
+        _showErrorDialog(e.message);
+      }
+    } catch (e, stack) {
+      AppLogger.error('백업 복원 오류', e, stack);
+      if (mounted) {
+        _showErrorDialog('백업 파일을 복원하는 중 오류가 발생했습니다: $e');
+      }
+    }
+  }
+
+  Future<void> _dismissBackupReminder() async {
+    await MealBackupService.dismissBackupReminder();
+    if (!mounted) return;
+    setState(() {
+      _backupReminder = null;
+    });
+  }
+
+  Future<void> _showPdfReportSheet() async {
+    if (_meals.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('공유할 식사 기록이 없습니다')),
+      );
+      return;
+    }
+
+    final now = DateTime.now();
+    final selectedPeriod = await showModalBottomSheet<DietReportPeriod>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        return Container(
+          padding: EdgeInsets.fromLTRB(
+            24,
+            16,
+            24,
+            24 + MediaQuery.of(sheetContext).padding.bottom,
+          ),
+          decoration: const BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                'PDF 식단 리포트 공유',
+                style: Theme.of(sheetContext).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '리포트에 포함할 기간을 선택하면 사진과 영양 분석이 담긴 PDF를 생성합니다',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Colors.grey.shade600,
+                ),
+              ),
+              const SizedBox(height: 18),
+              ...DietReportPeriod.values.map((period) {
+                final count = DietPdfService.filterMealsForPeriod(
+                  _meals,
+                  period,
+                  now: now,
+                ).length;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: _buildSheetActionTile(
+                    icon: Icons.picture_as_pdf_rounded,
+                    iconBgColor: const Color(0xFFFFEBEE),
+                    iconColor: const Color(0xFFC62828),
+                    title: '${period.label} 리포트 ($count건)',
+                    subtitle: count > 0
+                        ? '요약 통계, 끼니별 분포, 사진 포함 식사 내역 PDF'
+                        : '해당 기간에 기록된 식사가 없습니다',
+                    enabled: count > 0,
+                    onTap: () => Navigator.pop(sheetContext, period),
+                  ),
+                );
+              }),
+            ],
+          ),
+        );
+      },
+    );
+
+    if (selectedPeriod != null) {
+      await _sharePeriodReportPdf(selectedPeriod);
+    }
+  }
+
+  Future<void> _sharePeriodReportPdf(DietReportPeriod period) async {
+    final targetMeals = DietPdfService.filterMealsForPeriod(_meals, period);
+    if (targetMeals.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${period.label}에 기록된 식사가 없습니다')),
+      );
+      return;
+    }
+
+    try {
+      final docsDir =
+          _documentsDirPath ?? await MealImageStorage.getDocumentsDirPath();
+
+      final pdfFile = await _runWithProgressDialog(
+        '${period.label} PDF 식단 리포트를 만들고 있습니다...',
+        () async {
+          final bytes = await DietPdfService.generatePeriodReportPdf(
+            meals: targetMeals,
+            periodLabel: period.label,
+            documentsDirPath: docsDir,
+          );
+          return DietPdfService.savePdfToTempFile(
+            bytes,
+            filePrefix: 'whateat_report',
+          );
+        },
+      );
+      if (pdfFile == null || !mounted) return;
+
+      await shareFileWithOrigin(
+        context,
+        file: pdfFile,
+        mimeType: 'application/pdf',
+        subject: 'What Eat 식단 리포트 (${period.label})',
+        text: 'What Eat ${period.label} 식단 리포트 (총 ${targetMeals.length}건)입니다.',
+      );
+    } catch (e, stack) {
+      AppLogger.error('기간 PDF 리포트 생성/공유 오류', e, stack);
+      if (mounted) {
+        _showErrorDialog('PDF 리포트를 생성하는 중 오류가 발생했습니다: $e');
+      }
+    }
+  }
+
+  Future<void> _shareSingleMealPdf(Meal meal) async {
+    try {
+      final docsDir =
+          _documentsDirPath ?? await MealImageStorage.getDocumentsDirPath();
+
+      final pdfFile = await _runWithProgressDialog(
+        '식사 기록 PDF를 만들고 있습니다...',
+        () async {
+          final bytes = await DietPdfService.generateSingleMealPdf(
+            meal: meal,
+            documentsDirPath: docsDir,
+          );
+          return DietPdfService.savePdfToTempFile(
+            bytes,
+            filePrefix: 'whateat_meal',
+          );
+        },
+      );
+      if (pdfFile == null || !mounted) return;
+
+      await shareFileWithOrigin(
+        context,
+        file: pdfFile,
+        mimeType: 'application/pdf',
+        subject: 'What Eat 식사 기록 - ${meal.name}',
+        text:
+            '${DateFormat('yyyy.MM.dd HH:mm').format(meal.date)} ${meal.mealType.label} · ${meal.name}',
+      );
+    } catch (e, stack) {
+      AppLogger.error('단일 식사 PDF 공유 오류', e, stack);
+      if (mounted) {
+        _showErrorDialog('식사 기록 PDF를 생성하는 중 오류가 발생했습니다: $e');
+      }
+    }
   }
 
   Future<void> _deleteMeal(int id) async {
@@ -330,6 +844,19 @@ class _MealHistoryScreenState extends State<MealHistoryScreen>
             '식사 기록',
             style: TextStyle(fontWeight: FontWeight.bold),
           ),
+          actions: [
+            if (_meals.isNotEmpty)
+              IconButton(
+                icon: const Icon(Icons.picture_as_pdf_rounded),
+                onPressed: _isBusyAction ? null : _showPdfReportSheet,
+                tooltip: 'PDF 리포트 공유',
+              ),
+            IconButton(
+              icon: const Icon(Icons.folder_zip_outlined),
+              onPressed: _isBusyAction ? null : _showBackupRestoreSheet,
+              tooltip: '백업 및 복원',
+            ),
+          ],
         ),
         body: Container(
           decoration: const BoxDecoration(
@@ -360,6 +887,10 @@ class _MealHistoryScreenState extends State<MealHistoryScreen>
                               parent: BouncingScrollPhysics(),
                             ),
                             children: [
+                              if (_backupReminder?.shouldRemind == true) ...[
+                                _buildBackupReminderBanner(_backupReminder!),
+                                const SizedBox(height: 14),
+                              ],
                               WeeklyDietSummaryCard(
                                 summary: summary,
                                 compact: false,
@@ -388,6 +919,92 @@ class _MealHistoryScreenState extends State<MealHistoryScreen>
                   ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildBackupReminderBanner(BackupReminderStatus reminder) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFFBEB),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFFDE68A)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFEF3C7),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: const Icon(
+              Icons.backup_rounded,
+              color: Color(0xFFB45309),
+              size: 20,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '백업을 권장해요',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF92400E),
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  reminder.message,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: Color(0xFF78350F),
+                    height: 1.35,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextButton.icon(
+                  onPressed: _isBusyAction ? null : _exportBackupZip,
+                  style: TextButton.styleFrom(
+                    backgroundColor: const Color(0xFFD97706),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  icon: const Icon(Icons.upload_file_rounded, size: 15),
+                  label: const Text(
+                    '지금 백업하기',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            onPressed: _dismissBackupReminder,
+            icon: const Icon(
+              Icons.close_rounded,
+              size: 18,
+              color: Color(0xFFB45309),
+            ),
+            padding: const EdgeInsets.all(4),
+            constraints: const BoxConstraints(),
+            tooltip: '나중에 하기',
+          ),
+        ],
       ),
     );
   }
@@ -424,6 +1041,23 @@ class _MealHistoryScreenState extends State<MealHistoryScreen>
                   style: TextStyle(
                     fontSize: 13,
                     color: Colors.grey.shade500,
+                  ),
+                ),
+                const SizedBox(height: 20),
+                OutlinedButton.icon(
+                  onPressed: _isBusyAction ? null : _restoreFromBackupZip,
+                  icon: const Icon(Icons.download_for_offline_rounded, size: 18),
+                  label: const Text('백업 파일(.zip)에서 복원하기'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.secondary,
+                    side: const BorderSide(color: AppColors.primary),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 12,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
                   ),
                 ),
               ],
@@ -681,6 +1315,16 @@ class _MealHistoryScreenState extends State<MealHistoryScreen>
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
+                    ),
+                    IconButton(
+                      icon: const Icon(
+                        Icons.ios_share_rounded,
+                        color: AppColors.primary,
+                        size: 20,
+                      ),
+                      onPressed:
+                          _isBusyAction ? null : () => _shareSingleMealPdf(meal),
+                      tooltip: 'PDF로 공유',
                     ),
                     IconButton(
                       icon: const Icon(
