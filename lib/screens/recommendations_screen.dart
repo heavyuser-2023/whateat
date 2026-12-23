@@ -20,26 +20,25 @@ class RecommendationsScreen extends StatefulWidget {
   final List<String> healthConditions;
 
   const RecommendationsScreen({
-    Key? key,
+    super.key,
     required this.imageFile,
     required this.healthConditions,
-  }) : super(key: key);
+  });
 
   @override
-  _RecommendationsScreenState createState() => _RecommendationsScreenState();
+  State<RecommendationsScreen> createState() => _RecommendationsScreenState();
 }
 
 class _RecommendationsScreenState extends State<RecommendationsScreen> {
   final FoodRepository _foodRepository = FoodRepository();
+  final Set<String> _selectedFoodNames = {};
+
   bool _isLoading = true;
   bool _isSaving = false;
   bool _isSharingPdf = false;
   bool _hasError = false;
   String _errorMessage = '';
-  List<FoodRecommendation> _recommendations = [];
-  Set<String> _selectedFoodNames = {};
-  String _recognizedFood = '';
-  String _evaluation = '';
+  FoodAnalysisResult? _analysisResult;
 
   @override
   void initState() {
@@ -52,54 +51,61 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
       setState(() {
         _isLoading = true;
         _hasError = false;
+        _selectedFoodNames.clear();
       });
-      
-      AppLogger.info('메뉴 이미지 분석 시작...');
+
+      AppLogger.info('AI 3초 식단 신호등 분석 시작...');
       AppLogger.info('건강 조건: ${widget.healthConditions.join(', ')}');
-      
-      if (widget.healthConditions.length > 5) {
-        AppLogger.warning('주의: 건강 조건이 5개를 초과합니다. ${widget.healthConditions.length}개 조건');
-      }
-      
+
       final analysisResult = await _foodRepository.analyzeFood(
         widget.imageFile,
         widget.healthConditions,
       );
-      
-      AppLogger.info('분석 결과: 인식된 메뉴: ${analysisResult.recognizedFood}');
-      AppLogger.info('분석 결과: 평가: ${analysisResult.evaluation}');
-      AppLogger.info('분석 결과: 추천 개수: ${analysisResult.recommendations.length}');
-      
-      for (var rec in analysisResult.recommendations) {
-        AppLogger.info('추천: ${rec.name}, 점수: ${rec.compatibilityScore}');
+
+      final sortedRecs = List<FoodRecommendation>.from(
+        analysisResult.recommendations,
+      )..sort((a, b) => b.compatibilityScore.compareTo(a.compatibilityScore));
+
+      final normalizedResult = FoodAnalysisResult(
+        recognizedFood: analysisResult.recognizedFood.isEmpty
+            ? '음식 분석 결과'
+            : analysisResult.recognizedFood,
+        evaluation: analysisResult.evaluation.isEmpty
+            ? '현재 건강 기준에 맞춰 식단을 분석했습니다.'
+            : analysisResult.evaluation,
+        recommendations: sortedRecs,
+        photoType: analysisResult.photoType,
+        trafficLight: analysisResult.trafficLight,
+        headline: analysisResult.headline,
+        eatingTips: analysisResult.eatingTips,
+        cautionPoints: analysisResult.cautionPoints,
+        avoidFoods: analysisResult.avoidFoods,
+      );
+
+      // For a single meal/label photo (or when only 1 recommendation exists),
+      // auto-select the top dish so saving to history is literally 1 tap.
+      final preselected = <String>{};
+      if (sortedRecs.isNotEmpty &&
+          (normalizedResult.photoType != AnalysisPhotoType.menu ||
+              sortedRecs.length == 1)) {
+        preselected.add(sortedRecs.first.name);
       }
-      
-      // 추천 결과가 없거나 모델이 적절하게 응답하지 않았을 때 기본 처리
-      if (analysisResult.recommendations.isEmpty) {
-        AppLogger.warning('추천 결과가 없습니다.');
-        
-        setState(() {
-          _recommendations = []; // 빈 추천 목록 유지
-          _recognizedFood = analysisResult.recognizedFood.isEmpty ? 
-              "메뉴 분석 결과" : analysisResult.recognizedFood;
-          _evaluation = analysisResult.evaluation.isEmpty ? 
-              "이 메뉴에서 건강 상태에 적합한 음식을 찾을 수 없습니다." : analysisResult.evaluation;
-          _isLoading = false;
-        });
-      } else {
-        setState(() {
-          _recommendations = analysisResult.recommendations;
-          _recognizedFood = analysisResult.recognizedFood;
-          _evaluation = analysisResult.evaluation;
-          _isLoading = false;
-        });
-      }
+
+      if (!mounted) return;
+      setState(() {
+        _analysisResult = normalizedResult;
+        _selectedFoodNames
+          ..clear()
+          ..addAll(preselected);
+        _isLoading = false;
+      });
     } catch (e) {
-      AppLogger.error('메뉴 분석 오류', e);
+      AppLogger.error('음식 분석 오류', e);
+      if (!mounted) return;
       setState(() {
         _isLoading = false;
         _hasError = true;
-        _errorMessage = '메뉴를 분석하는 중 오류가 발생했습니다: $e';
+        _errorMessage = '사진을 분석하는 중 오류가 발생했습니다: $e';
       });
     }
   }
@@ -121,10 +127,15 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
   }
 
   double? _calculateSelectedAverageScore() {
-    final selectedRecs = _recommendations
+    final result = _analysisResult;
+    if (result == null) return null;
+
+    final selectedRecs = result.recommendations
         .where((rec) => _selectedFoodNames.contains(rec.name))
         .toList();
-    if (selectedRecs.isEmpty) return null;
+    if (selectedRecs.isEmpty) {
+      return result.primaryScore;
+    }
     final total = selectedRecs.fold<double>(
       0.0,
       (sum, rec) => sum + rec.compatibilityScore,
@@ -132,17 +143,58 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     return (total / selectedRecs.length).clamp(0.0, 1.0);
   }
 
+  String _resolvedSaveMealName() {
+    if (_selectedFoodNames.isNotEmpty) {
+      return _selectedFoodNames.join(', ');
+    }
+    return _analysisResult?.recognizedFood ?? '식사 기록';
+  }
+
+  String _resolvedSaveDescription() {
+    final result = _analysisResult;
+    if (result == null) return '';
+
+    final selectedRecs = result.recommendations
+        .where((rec) => _selectedFoodNames.contains(rec.name))
+        .toList();
+
+    final buffer = StringBuffer();
+    if (result.headline.isNotEmpty) {
+      buffer.writeln('[${result.trafficLight.label}] ${result.headline}');
+    }
+    if (selectedRecs.isNotEmpty) {
+      buffer.writeln(
+        selectedRecs.map((rec) => '${rec.name}: ${rec.description}').join('\n\n'),
+      );
+    } else if (result.evaluation.isNotEmpty) {
+      buffer.writeln(result.evaluation);
+    }
+    if (result.eatingTips.isNotEmpty) {
+      buffer.writeln('\n섭취 팁: ${result.eatingTips.join(' / ')}');
+    }
+    return buffer.toString().trim();
+  }
+
   Future<void> _showSaveMealSheet() async {
-    if (_selectedFoodNames.isEmpty) {
-      _showErrorDialog('저장할 음식을 한 개 이상 선택해주세요');
+    final result = _analysisResult;
+    if (result == null) return;
+
+    if (result.photoType == AnalysisPhotoType.menu &&
+        result.recommendations.length > 1 &&
+        _selectedFoodNames.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('먹기로 고른 메뉴를 한 개 이상 탭해서 선택해주세요')),
+      );
       return;
     }
 
     final avgScore = _calculateSelectedAverageScore();
+    final saveName = _resolvedSaveMealName();
     MealType selectedMealType = MealType.inferFromDateTime(DateTime.now());
     final memoController = TextEditingController();
 
-    final result = await showModalBottomSheet<({MealType mealType, String memo})>(
+    final sheetResult =
+        await showModalBottomSheet<({MealType mealType, String memo})>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
@@ -177,9 +229,10 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
                         Expanded(
                           child: Text(
                             '식사 기록 저장',
-                            style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                                  fontWeight: FontWeight.w800,
-                                ),
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleLarge
+                                ?.copyWith(fontWeight: FontWeight.w800),
                           ),
                         ),
                         if (avgScore != null)
@@ -205,7 +258,7 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      _selectedFoodNames.join(', '),
+                      saveName,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                             color: AppColors.textPrimary,
                             fontWeight: FontWeight.w600,
@@ -237,7 +290,9 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
                           selectedColor: AppColors.primary,
                           backgroundColor: AppColors.background,
                           labelStyle: TextStyle(
-                            color: isSelected ? Colors.white : AppColors.textPrimary,
+                            color: isSelected
+                                ? Colors.white
+                                : AppColors.textPrimary,
                             fontWeight: FontWeight.w600,
                           ),
                           shape: RoundedRectangleBorder(
@@ -261,8 +316,9 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
                       maxLength: 150,
                       maxLines: 2,
                       decoration: InputDecoration(
-                        hintText: '예: 국물은 남기고 건더기 위주로 먹음',
-                        hintStyle: TextStyle(color: Colors.grey.shade400, fontSize: 14),
+                        hintText: '예: 채소 먼저 먹고 국물은 절반 남김',
+                        hintStyle:
+                            TextStyle(color: Colors.grey.shade400, fontSize: 14),
                         filled: true,
                         fillColor: AppColors.background,
                         border: OutlineInputBorder(
@@ -300,8 +356,11 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
 
     memoController.dispose();
 
-    if (result != null) {
-      await _persistMeal(mealType: result.mealType, memo: result.memo);
+    if (sheetResult != null) {
+      await _persistMeal(
+        mealType: sheetResult.mealType,
+        memo: sheetResult.memo,
+      );
     }
   }
 
@@ -312,12 +371,9 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     AppLogger.info('식사 저장 시작 (${mealType.label})');
 
     try {
-      setState(() {
-        _isSaving = true;
-      });
+      setState(() => _isSaving = true);
 
       if (!await widget.imageFile.exists()) {
-        AppLogger.error('원본 이미지 파일이 존재하지 않음: ${widget.imageFile.path}');
         if (mounted) {
           setState(() => _isSaving = false);
           _showErrorDialog('이미지 파일이 없어 저장할 수 없습니다');
@@ -330,11 +386,8 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
       final double? averageScore = _calculateSelectedAverageScore();
 
       final meal = Meal(
-        name: _selectedFoodNames.join(', '),
-        description: _recommendations
-            .where((rec) => _selectedFoodNames.contains(rec.name))
-            .map((rec) => '${rec.name}: ${rec.description}')
-            .join('\n\n'),
+        name: _resolvedSaveMealName(),
+        description: _resolvedSaveDescription(),
         imagePath: relativeImagePath,
         date: DateTime.now(),
         healthConditions: widget.healthConditions,
@@ -347,9 +400,7 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
       AppLogger.info('저장된 식사 ID: $mealId');
 
       if (!mounted) return;
-      setState(() {
-        _isSaving = false;
-      });
+      setState(() => _isSaving = false);
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -363,50 +414,35 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     } catch (e) {
       AppLogger.error('식사 저장 오류', e);
       if (mounted) {
-        setState(() {
-          _isSaving = false;
-        });
+        setState(() => _isSaving = false);
         _showErrorDialog('식사 정보를 저장하는 중 오류가 발생했습니다: $e');
       }
     }
   }
 
   void _viewMealHistory() {
-    AppLogger.info('식사 기록 화면으로 이동');
-    
-    // 식사 저장 중이면 완료될 때까지 기다림
     if (_isLoading || _isSaving) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('식사 저장 중입니다. 잠시 기다려주세요.')),
       );
       return;
     }
-    
+
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (BuildContext context) => const MealHistoryScreen(refreshOnShow: true),
+        builder: (BuildContext context) =>
+            const MealHistoryScreen(refreshOnShow: true),
       ),
-    ).then((_) {
-      AppLogger.info('식사 기록 화면에서 돌아옴');
-    });
-  }
-  
-  void _retryAnalysis() {
-    _analyzeFood();
+    );
   }
 
   Future<void> _shareAnalysisPdf() async {
-    if (_isSharingPdf || _isLoading || _hasError) return;
+    final result = _analysisResult;
+    if (_isSharingPdf || _isLoading || _hasError || result == null) return;
     setState(() => _isSharingPdf = true);
 
     try {
-      final result = FoodAnalysisResult(
-        recognizedFood: _recognizedFood,
-        evaluation: _evaluation,
-        recommendations: _recommendations,
-      );
-
       final pdfBytes = await DietPdfService.generateAnalysisResultPdf(
         analysisResult: result,
         healthConditions: widget.healthConditions,
@@ -423,8 +459,9 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
         context,
         file: pdfFile,
         mimeType: 'application/pdf',
-        subject: 'What Eat AI 음식 분석 결과',
-        text: 'What Eat AI 맞춤 음식 분석 PDF 리포트입니다.',
+        subject: 'What Eat AI 식단 신호등 결과',
+        text:
+            '[${result.trafficLight.label}] ${result.headline.isNotEmpty ? result.headline : result.recognizedFood}',
       );
     } catch (e) {
       AppLogger.error('분석 결과 PDF 공유 오류', e);
@@ -438,18 +475,61 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     }
   }
 
+  void _toggleFoodSelection(String foodName) {
+    setState(() {
+      if (_selectedFoodNames.contains(foodName)) {
+        _selectedFoodNames.remove(foodName);
+      } else {
+        _selectedFoodNames.add(foodName);
+      }
+    });
+  }
+
+  Color _trafficColor(TrafficLightStatus status) {
+    switch (status) {
+      case TrafficLightStatus.green:
+        return const Color(0xFF16A34A);
+      case TrafficLightStatus.yellow:
+        return const Color(0xFFD97706);
+      case TrafficLightStatus.red:
+        return const Color(0xFFDC2626);
+    }
+  }
+
+  Color _trafficSoftBg(TrafficLightStatus status) {
+    switch (status) {
+      case TrafficLightStatus.green:
+        return const Color(0xFFF0FDF4);
+      case TrafficLightStatus.yellow:
+        return const Color(0xFFFFFBEB);
+      case TrafficLightStatus.red:
+        return const Color(0xFFFEF2F2);
+    }
+  }
+
+  Color _trafficBorderColor(TrafficLightStatus status) {
+    switch (status) {
+      case TrafficLightStatus.green:
+        return const Color(0xFFBBF7D0);
+      case TrafficLightStatus.yellow:
+        return const Color(0xFFFDE68A);
+      case TrafficLightStatus.red:
+        return const Color(0xFFFECACA);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final bool canSave =
-        !_isLoading && !_hasError && _recommendations.isNotEmpty && _selectedFoodNames.isNotEmpty;
-    final bool canSharePdf = !_isLoading && !_hasError;
+    final result = _analysisResult;
+    final bool canSharePdf = !_isLoading && !_hasError && result != null;
+    final bool showSaveBar = !_isLoading && !_hasError && result != null;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.dark,
       child: Scaffold(
         extendBodyBehindAppBar: true,
         appBar: AppBar(
-          backgroundColor: Colors.white.withValues(alpha: 0.85),
+          backgroundColor: Colors.white.withValues(alpha: 0.88),
           elevation: 0,
           flexibleSpace: ClipRRect(
             child: BackdropFilter(
@@ -462,7 +542,7 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
             onPressed: () => Navigator.of(context).pop(),
           ),
           title: const Text(
-            '분석 결과',
+            'AI 식단 신호등',
             style: TextStyle(fontWeight: FontWeight.bold),
           ),
           actions: [
@@ -486,12 +566,6 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
               onPressed: _viewMealHistory,
               tooltip: '식사 기록 보기',
             ),
-            if (canSave)
-              IconButton(
-                icon: const Icon(Icons.bookmark_add_rounded),
-                onPressed: _isSaving ? null : _showSaveMealSheet,
-                tooltip: '선택한 음식을 저장',
-              ),
           ],
         ),
         body: Container(
@@ -500,8 +574,8 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
               colors: [
-                Color(0xFFE0F7FA), // Very light Cyan
-                Color(0xFFF8F9FB), // Background default
+                Color(0xFFE8FBF6),
+                Color(0xFFF8F9FB),
               ],
               stops: [0.0, 0.4],
             ),
@@ -509,24 +583,13 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
           child: SafeArea(
             bottom: false,
             child: _isLoading
-                ? Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        const CircularProgressIndicator(color: Color(0xFF00BFA5)),
-                        const SizedBox(height: 16),
-                        const Text('메뉴 이미지 분석 중...', style: TextStyle(fontSize: 16)),
-                        const SizedBox(height: 24),
-                        const GoogleBannerAd(),
-                      ],
-                    ),
-                  )
-                : _hasError
+                ? _buildLoadingView()
+                : _hasError || result == null
                     ? _buildErrorView()
                     : Column(
                         children: [
-                          Expanded(child: _buildResultView()),
-                          if (canSave) _buildBottomSaveBar(),
+                          Expanded(child: _buildResultView(result)),
+                          if (showSaveBar) _buildBottomSaveBar(result),
                         ],
                       ),
           ),
@@ -535,8 +598,58 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     );
   }
 
-  Widget _buildBottomSaveBar() {
+  Widget _buildLoadingView() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const CircularProgressIndicator(color: AppColors.primary),
+            const SizedBox(height: 18),
+            const Text(
+              '사진 유형과 식단 신호등을 판독 중이에요',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: AppColors.textPrimary,
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '밥상 · 메뉴판 · 영양성분표를 자동으로 구분하고 있어요',
+              style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 24),
+            const GoogleBannerAd(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBottomSaveBar(FoodAnalysisResult result) {
     final avgScore = _calculateSelectedAverageScore();
+    final bool needsMenuSelection =
+        result.photoType == AnalysisPhotoType.menu &&
+            result.recommendations.length > 1 &&
+            _selectedFoodNames.isEmpty;
+
+    final String buttonText;
+    if (_isSaving) {
+      buttonText = '기록 저장 중...';
+    } else if (needsMenuSelection) {
+      buttonText = '먹을 메뉴를 위에서 탭해 선택하세요';
+    } else if (_selectedFoodNames.length > 1) {
+      buttonText =
+          '선택한 ${_selectedFoodNames.length}개 식사 기록하기${avgScore != null ? ' (${(avgScore * 100).round()}%)' : ''}';
+    } else {
+      buttonText =
+          '이 식사 기록하기${avgScore != null ? ' (적합도 ${(avgScore * 100).round()}%)' : ''}';
+    }
+
     return Container(
       padding: EdgeInsets.fromLTRB(
         20,
@@ -557,7 +670,7 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
       child: SizedBox(
         width: double.infinity,
         child: ElevatedButton.icon(
-          onPressed: _isSaving ? null : _showSaveMealSheet,
+          onPressed: (_isSaving || needsMenuSelection) ? null : _showSaveMealSheet,
           icon: _isSaving
               ? const SizedBox(
                   width: 18,
@@ -568,16 +681,12 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
                   ),
                 )
               : const Icon(Icons.bookmark_add_rounded),
-          label: Text(
-            _isSaving
-                ? '저장 중...'
-                : '선택한 ${_selectedFoodNames.length}개 식사 기록하기${avgScore != null ? ' (${(avgScore * 100).round()}%)' : ''}',
-          ),
+          label: Text(buttonText),
         ),
       ),
     );
   }
-  
+
   Widget _buildErrorView() {
     return Center(
       child: Padding(
@@ -586,243 +695,389 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             const Icon(
-              Icons.error_outline,
-              color: Colors.red,
+              Icons.error_outline_rounded,
+              color: AppColors.error,
               size: 64,
             ),
             const SizedBox(height: 16),
             Text(
-              _errorMessage.isEmpty 
-                  ? '메뉴를 분석하는 중 오류가 발생했습니다.' 
-                  : _errorMessage.replaceAll('이미지', '메뉴').replaceAll('추천 음식', '메뉴 내 추천 음식'),
+              _errorMessage.isEmpty
+                  ? '사진을 분석하는 중 오류가 발생했습니다.'
+                  : _errorMessage,
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 18),
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 24),
             ElevatedButton.icon(
-              onPressed: _retryAnalysis,
-              icon: const Icon(Icons.refresh),
+              onPressed: _analyzeFood,
+              icon: const Icon(Icons.refresh_rounded),
               label: const Text('다시 분석하기'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.green,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 32,
-                  vertical: 16,
-                ),
-              ),
             ),
           ],
         ),
       ),
     );
   }
-  
-  Widget _buildResultView() {
-    // 추천 음식 목록을 건강에 좋은 음식과 차선책으로 분리
-    final goodFoods = _recommendations.where((rec) => !rec.name.toLowerCase().contains('차선책')).toList()
-      ..sort((a, b) => b.compatibilityScore.compareTo(a.compatibilityScore));
-    
-    final alternativeFoods = _recommendations.where((rec) => rec.name.toLowerCase().contains('차선책')).toList()
-      ..sort((a, b) => b.compatibilityScore.compareTo(a.compatibilityScore));
-    
+
+  Widget _buildResultView(FoodAnalysisResult result) {
+    final recommendations = result.recommendations;
+    final trafficColor = _trafficColor(result.trafficLight);
+
     return SingleChildScrollView(
+      physics: const BouncingScrollPhysics(),
+      padding: const EdgeInsets.only(bottom: 24),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 이미지 영역
-          Container(
-            height: 180,
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(12.0),
-              child: Image.file(
-                widget.imageFile,
-                fit: BoxFit.cover,
-              ),
-            ),
-          ),
-          
-          // 분석 결과 영역
-          Container(
-            width: double.infinity,
-            margin: const EdgeInsets.symmetric(horizontal: 16.0),
-            padding: const EdgeInsets.all(24.0),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(24.0),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withOpacity(0.04),
-                  blurRadius: 15,
-                  offset: const Offset(0, 5),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          // 1. Captured Photo with detected photoType overlay badge
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+            child: Stack(
               children: [
-                Text(
-                  '인식된 메뉴: $_recognizedFood',
-                  style: const TextStyle(
-                    fontSize: 18, 
-                    fontWeight: FontWeight.bold
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(22),
+                  child: SizedBox(
+                    height: 195,
+                    width: double.infinity,
+                    child: Image.file(
+                      widget.imageFile,
+                      fit: BoxFit.cover,
+                    ),
                   ),
                 ),
-                const SizedBox(height: 12),
-                Text(
-                  _evaluation,
-                  style: TextStyle(fontSize: 16, color: Colors.grey[700]),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 15),
-                // --- AI 분석 결과 주의 문구 추가 --- 
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: Colors.orange.shade50, // 눈에 띄는 배경색
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.orange.shade200, width: 1), // 테두리 추가
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(Icons.warning_amber_rounded, color: Colors.orange.shade700, size: 20),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          '중요 안내: 본 분석 결과는 AI가 생성한 일반적인 정보이며 참고용입니다. 앱 내 정보는 의학적 진단이나 전문가의 조언을 대체할 수 없으며, 인용된 출처 정보가 없거나 부정확할 수 있습니다. 건강 관련 결정은 반드시 의사 또는 자격을 갖춘 의료 전문가와 상의하십시오.',
-                          style: TextStyle(
-                            fontSize: 13.5, // 약간 작은 폰트
-                            color: Colors.orange.shade900, // 좀 더 진한 텍스트 색상
-                            height: 1.4, // 줄 간격
-                            fontWeight: FontWeight.w500, // 약간 두껍게
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                // --- 주의 문구 끝 --- 
-                const SizedBox(height: 20),
-                const Divider(),
-                Text(
-                  '고려된 건강 조건: ${widget.healthConditions.join(", ")}',
-                  style: const TextStyle(fontSize: 14, color: Colors.grey),
-                ),
-              ],
-            ),
-          ),
-          
-          // 첫 번째 Google AdMob 배너 광고 추가
-          const GoogleBannerAd(),
-          
-          // 다시 분석 버튼 (모든 추천이 없을 때)
-          if (_recommendations.isEmpty)
-            Padding(
-              padding: const EdgeInsets.all(24.0),
-              child: Column(
-                children: [
-                  // 추천 음식 제목
-                  Text(
-                    '추천 결과',
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      color: Colors.green.shade800,
-                      fontWeight: FontWeight.bold,
-                      shadows: [
-                        Shadow(
+                Positioned(
+                  top: 12,
+                  left: 12,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.68),
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          _photoTypeIcon(result.photoType),
+                          size: 14,
                           color: Colors.white,
-                          offset: Offset(0, 0),
-                          blurRadius: 3,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          result.photoType.badgeLabel,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ],
                     ),
-                    textAlign: TextAlign.center,
                   ),
-                  const SizedBox(height: 24),
-                  const Text(
-                    '이 메뉴에서 건강 상태에 적합한 음식을 찾을 수 없습니다.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                Positioned(
+                  top: 12,
+                  right: 12,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: trafficColor,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Text(
+                      result.trafficLight.label,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
                   ),
-                  const SizedBox(height: 16),
-                  const Text(
-                    '다른 메뉴를 다시 시도해보세요.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 15),
+                ),
+              ],
+            ),
+          ),
+
+          // 2. Traffic Light Hero Verdict Card
+          _buildTrafficLightHeroCard(result),
+
+          // 3. Actionable Eating Tips ("이렇게 드시면 좋아요")
+          if (result.eatingTips.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            _buildEatingTipsCard(result.eatingTips),
+          ],
+
+          // 4. Avoid Foods / Watch-out Card
+          if (result.avoidFoods.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            _buildAvoidFoodsCard(result),
+          ],
+
+          const SizedBox(height: 12),
+          const GoogleBannerAd(),
+
+          // 5. Recommendations / Item Breakdown
+          if (recommendations.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 18, 18, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      result.photoType.recommendationsHeading,
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            color: AppColors.secondary,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -0.3,
+                          ),
+                    ),
                   ),
-                  const SizedBox(height: 24),
-                  ElevatedButton.icon(
-                    onPressed: _retryAnalysis,
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('다시 분석하기'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.green.shade700,
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                  Text(
+                    result.photoType == AnalysisPhotoType.menu
+                        ? '탭해서 기록 선택'
+                        : '${recommendations.length}개 항목',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Colors.grey.shade600,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ],
               ),
             ),
-          
-          // 건강에 좋은 음식 섹션
-          if (goodFoods.isNotEmpty) ...[
-            // 건강에 좋은 음식 제목
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.only(top: 24.0, left: 16.0, right: 16.0, bottom: 8.0),
-              child: Text(
-                '이 메뉴에서 건강에 좋은 음식 순위',
-                style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                  color: const Color(0xFF00897B),
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.5,
+            ...recommendations.asMap().entries.map(
+                  (entry) => _buildRecommendationCard(
+                    entry.value,
+                    rank: entry.key + 1,
+                  ),
+                ),
+          ] else
+            Padding(
+              padding: const EdgeInsets.all(20),
+              child: Container(
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Column(
+                  children: [
+                    Text(
+                      '별도의 추천 메뉴 목록은 없지만 아래 버튼으로 현재 식사를 바로 기록할 수 있어요.',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        color: Colors.grey.shade700,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 12),
+                    TextButton.icon(
+                      onPressed: _analyzeFood,
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      label: const Text('다시 분석하기'),
+                    ),
+                  ],
                 ),
               ),
             ),
-            
-            // 건강에 좋은 음식 목록
-            ListView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              padding: const EdgeInsets.only(bottom: 16.0, left: 16.0, right: 16.0),
-              itemCount: goodFoods.length,
-              itemBuilder: (BuildContext context, int index) {
-                return _buildRecommendationCard(goodFoods[index], false);
-              },
+
+          // 6. Compact Medical Disclaimer
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: Colors.orange.shade50,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: Colors.orange.shade200),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.info_outline_rounded,
+                    color: Colors.orange.shade800,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '본 AI 분석 결과는 식단 선택을 돕는 참고용 정보이며 의학적 진단이나 처방을 대체하지 않습니다.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Colors.orange.shade900,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTrafficLightHeroCard(FoodAnalysisResult result) {
+    final status = result.trafficLight;
+    final mainColor = _trafficColor(status);
+    final softBg = _trafficSoftBg(status);
+    final borderColor = _trafficBorderColor(status);
+    final headlineText = result.headline.isNotEmpty
+        ? result.headline
+        : status.defaultSubtitle;
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: borderColor, width: 1.4),
+        boxShadow: [
+          BoxShadow(
+            color: mainColor.withValues(alpha: 0.08),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: softBg,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Row(
+              children: [
+                _TrafficLightLamp(status: status),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        status.label,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                          color: mainColor,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        headlineText,
+                        style: const TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.textPrimary,
+                          height: 1.3,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            result.recognizedFood,
+            style: const TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w800,
+              color: AppColors.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            result.evaluation,
+            style: TextStyle(
+              fontSize: 14,
+              color: Colors.grey.shade700,
+              height: 1.55,
+            ),
+          ),
+          if (result.cautionPoints.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: result.cautionPoints
+                  .map(
+                    (point) => Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFF7ED),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFFED7AA)),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.warning_amber_rounded,
+                            size: 13,
+                            color: Color(0xFFC2410C),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            point,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF9A3412),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                  .toList(),
             ),
           ],
-          
-          // 두 번째 Google AdMob 배너 광고 추가 (좀 더 큰 사이즈)
-          const GoogleBannerAd(adType: 'large'),
-          
-          // 차선책 음식 섹션
-          if (alternativeFoods.isNotEmpty) ...[
-            // 차선책 음식 제목
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.only(top: 32.0, left: 16.0, right: 16.0, bottom: 8.0),
-              child: Text(
-                '조금 더 나은 차선책 옵션',
-                style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                  color: const Color(0xFFE57373),
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.5,
-                ),
-              ),
-            ),
-            
-            // 차선책 음식 목록
-            ListView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              padding: const EdgeInsets.only(bottom: 24.0, left: 16.0, right: 16.0),
-              itemCount: alternativeFoods.length,
-              itemBuilder: (BuildContext context, int index) {
-                return _buildRecommendationCard(alternativeFoods[index], true);
-              },
+          if (widget.healthConditions.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            const Divider(height: 1),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: widget.healthConditions
+                  .map(
+                    (condition) => Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppColors.chipBackground,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        condition,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.secondary,
+                        ),
+                      ),
+                    ),
+                  )
+                  .toList(),
             ),
           ],
         ],
@@ -830,42 +1085,186 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     );
   }
 
-  Widget _buildRecommendationCard(FoodRecommendation recommendation, bool isAlternative) {
-    // 트렌디한 색상 적용
-    final Color backgroundColor = isAlternative 
-        ? const Color(0xFFFFF0EC)  // Soft red/orange
-        : const Color(0xFFE0F2F1); // Soft teal
-    
-    final Color borderColor = isAlternative
-        ? const Color(0xFFFFCCBC)
-        : const Color(0xFFB2DFDB);
-    
-    final Color iconColor = isAlternative
-        ? const Color(0xFFE57373)
-        : const Color(0xFF00BFA5);
-    
-    final Widget icon = isAlternative
-        ? const Icon(Icons.change_circle_outlined, size: 24)
-        : const Icon(Icons.check_circle_rounded, size: 24);
-    
-    final bool isSelected = _selectedFoodNames.contains(recommendation.name);
-    
-    // 적합도 점수 정수 변환 (0-100 척도)
-    final int compatibilityPercentage = (recommendation.compatibilityScore * 100).round();
-    
+  Widget _buildEatingTipsCard(List<String> tips) {
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      margin: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF0FDF8),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: const Color(0xFFB2DFDB)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(
+                Icons.tips_and_updates_rounded,
+                color: AppColors.secondary,
+                size: 20,
+              ),
+              SizedBox(width: 8),
+              Text(
+                '이렇게 드시면 훨씬 좋아요',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.secondary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          ...tips.asMap().entries.map((entry) {
+            return Padding(
+              padding: EdgeInsets.only(
+                bottom: entry.key == tips.length - 1 ? 0 : 8,
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 20,
+                    height: 20,
+                    margin: const EdgeInsets.only(top: 1),
+                    alignment: Alignment.center,
+                    decoration: const BoxDecoration(
+                      color: AppColors.primary,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Text(
+                      '${entry.key + 1}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      entry.value,
+                      style: const TextStyle(
+                        fontSize: 13.8,
+                        color: AppColors.textPrimary,
+                        height: 1.45,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAvoidFoodsCard(FoodAnalysisResult result) {
+    final String heading;
+    switch (result.photoType) {
+      case AnalysisPhotoType.menu:
+        heading = '피하면 좋은 메뉴';
+        break;
+      case AnalysisPhotoType.nutritionLabel:
+        heading = '주의해야 할 성분 · 원재료';
+        break;
+      case AnalysisPhotoType.meal:
+      case AnalysisPhotoType.unknown:
+        heading = '덜어내거나 줄이면 좋은 요소';
+        break;
+    }
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFEF2F2),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: const Color(0xFFFECACA)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.block_rounded,
+                color: Color(0xFFDC2626),
+                size: 18,
+              ),
+              const SizedBox(width: 7),
+              Text(
+                heading,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFFB91C1C),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: result.avoidFoods
+                .map(
+                  (item) => Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFFCA5A5)),
+                    ),
+                    child: Text(
+                      item,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF991B1B),
+                      ),
+                    ),
+                  ),
+                )
+                .toList(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRecommendationCard(
+    FoodRecommendation recommendation, {
+    required int rank,
+  }) {
+    final bool isSelected = _selectedFoodNames.contains(recommendation.name);
+    final int compatibilityPercentage =
+        (recommendation.compatibilityScore * 100).round();
+    final TrafficLightStatus itemLight = recommendation.trafficLight;
+    final Color statusColor = _trafficColor(itemLight);
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(20),
         border: Border.all(
-          color: isSelected ? const Color(0xFF00897B) : borderColor,
-          width: isSelected ? 2.5 : 1.0,
+          color: isSelected ? AppColors.secondary : Colors.grey.shade200,
+          width: isSelected ? 2.2 : 1.0,
         ),
         boxShadow: [
           BoxShadow(
-            color: isSelected ? const Color(0xFF00897B).withOpacity(0.15) : Colors.black.withOpacity(0.03),
-            blurRadius: isSelected ? 15 : 8,
+            color: isSelected
+                ? AppColors.secondary.withValues(alpha: 0.12)
+                : Colors.black.withValues(alpha: 0.03),
+            blurRadius: isSelected ? 14 : 8,
             offset: const Offset(0, 4),
           ),
         ],
@@ -874,144 +1273,92 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
         onTap: () => _toggleFoodSelection(recommendation.name),
         borderRadius: BorderRadius.circular(20),
         child: Padding(
-          padding: const EdgeInsets.all(20.0),
+          padding: const EdgeInsets.all(18),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // 헤더 영역 (음식 이름 + 아이콘)
               Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
+                  Container(
+                    width: 26,
+                    height: 26,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: statusColor.withValues(alpha: 0.14),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Text(
+                      '$rank',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: statusColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: Text(
                       recommendation.name,
                       style: const TextStyle(
                         fontSize: 16,
-                        fontWeight: FontWeight.bold,
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.textPrimary,
                       ),
                     ),
-                  ),
-                  SizedBox(
-                    width: 40,
-                    child: CircleAvatar(
-                      backgroundColor: backgroundColor,
-                      child: IconTheme(
-                        data: IconThemeData(color: iconColor),
-                        child: isSelected
-                            ? const Icon(Icons.check, size: 24, color: Colors.blue)
-                            : icon,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              
-              const SizedBox(height: 12),
-              
-              // 적합도 표시 바
-              Row(
-                children: [
-                  Icon(
-                    Icons.favorite,
-                    color: compatibilityPercentage >= 80
-                        ? Colors.green
-                        : compatibilityPercentage >= 60
-                            ? Colors.amber
-                            : Colors.orange,
-                    size: 20,
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    '적합도: $compatibilityPercentage%',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 14,
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 4,
                     ),
+                    decoration: BoxDecoration(
+                      color: statusColor,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      '$compatibilityPercentage%',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(
+                    isSelected
+                        ? Icons.check_circle_rounded
+                        : Icons.radio_button_unchecked_rounded,
+                    color: isSelected
+                        ? AppColors.secondary
+                        : Colors.grey.shade400,
+                    size: 24,
                   ),
                 ],
               ),
-              
-              const SizedBox(height: 8),
-              
-              // 적합도 그라데이션 바 추가
-              Container(
-                height: 12,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(6),
-                  gradient: const LinearGradient(
-                    colors: [Colors.red, Colors.yellow, Colors.green],
-                    stops: [0.0, 0.5, 1.0],
-                  ),
-                ),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: Stack(
-                    children: [
-                      Container(
-                        width: double.infinity,
-                        color: Colors.grey.shade200,
-                      ),
-                      FractionallySizedBox(
-                        widthFactor: recommendation.compatibilityScore,
-                        child: Container(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              colors: [
-                                Colors.red,
-                                Colors.orange,
-                                Colors.yellow,
-                                Colors.lightGreen,
-                                Colors.green,
-                              ],
-                              stops: const [0.0, 0.25, 0.5, 0.75, 1.0],
-                            ),
-                          ),
-                        ),
-                      ),
-                      // 점수 마커
-                      Positioned(
-                        left: MediaQuery.of(context).size.width * 0.9 * recommendation.compatibilityScore - 16,
-                        child: Container(
-                          width: 4,
-                          height: 12,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ],
-                  ),
+              const SizedBox(height: 10),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: LinearProgressIndicator(
+                  value: recommendation.compatibilityScore.clamp(0.0, 1.0),
+                  minHeight: 7,
+                  backgroundColor: Colors.grey.shade200,
+                  valueColor: AlwaysStoppedAnimation<Color>(statusColor),
                 ),
               ),
-              
-              const SizedBox(height: 8),
-              
-              // 설명
+              const SizedBox(height: 10),
               Text(
                 recommendation.description,
-                style: const TextStyle(fontSize: 14),
+                style: TextStyle(
+                  fontSize: 13.8,
+                  color: Colors.grey.shade800,
+                  height: 1.5,
+                ),
               ),
-              
-              // 출처 정보 표시 (새로운 _buildSourceWidget 사용)
               if (recommendation.source.isNotEmpty)
                 _buildSourceWidget(recommendation.source),
-              
-              // 선택 상태 표시
-              if (isSelected)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8.0),
-                  child: Row(
-                    children: [
-                      Icon(Icons.check_circle, color: Colors.blue.shade500, size: 20),
-                      const SizedBox(width: 4),
-                      const Text(
-                        '선택됨',
-                        style: TextStyle(
-                          color: Colors.blue,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
             ],
           ),
         ),
@@ -1019,34 +1366,47 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     );
   }
 
-  // 새로운 출처 표시 위젯
+  IconData _photoTypeIcon(AnalysisPhotoType type) {
+    switch (type) {
+      case AnalysisPhotoType.meal:
+        return Icons.restaurant_rounded;
+      case AnalysisPhotoType.menu:
+        return Icons.menu_book_rounded;
+      case AnalysisPhotoType.nutritionLabel:
+        return Icons.fact_check_outlined;
+      case AnalysisPhotoType.unknown:
+        return Icons.auto_awesome_rounded;
+    }
+  }
+
   Widget _buildSourceWidget(String sourceText) {
-    // 현재 앱 언어 코드 가져오기
     final String langCode = ui.PlatformDispatcher.instance.locale.languageCode;
+    final String noSourceText =
+        langCode == 'ko' ? '출처 정보 없음' : 'Source information not available';
+    final String generalSourceBaseText = langCode == 'ko'
+        ? '일반적인 식단 지침 보기 (AHA)'
+        : 'View general dietary guidelines (AHA)';
+    final String specificSourceBaseText =
+        langCode == 'ko' ? '출처 링크' : 'Source link';
+    const String generalSourceUrl =
+        'https://www.heart.org/en/healthy-living/healthy-eating/eat-smart/nutrition-basics/aha-dietary-recommendations';
 
-    // 다국어 문자열 정의
-    final String noSourceText = langCode == 'ko' ? '출처 정보 없음' : 'Source information not available';
-    final String generalSourceBaseText = langCode == 'ko' ? '일반적인 식단 지침 보기 (AHA)' : 'View general dietary guidelines (AHA)';
-    final String specificSourceBaseText = langCode == 'ko' ? '출처 링크' : 'Source link';
-    final String noSourceLinkText = langCode == 'ko' ? '(출처 링크 없음)' : '(Source link not available)';
-
-    // 일반적인 출처 정보 (Fallback 용)
-    const String generalSourceUrl = 'https://www.heart.org/en/healthy-living/healthy-eating/eat-smart/nutrition-basics/aha-dietary-recommendations';
-
-    // 초기 유효성 검사: 비어있거나 "출처 정보 없음" 키워드 포함 시
     if (sourceText.trim().isEmpty || sourceText.contains('출처 정보 없음')) {
-      // "출처 정보 없음" 텍스트 표시 (스타일은 유지)
       return Padding(
         padding: const EdgeInsets.only(top: 8.0),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Icon(Icons.source_outlined, size: 16, color: Colors.grey),
+            const Icon(Icons.source_outlined, size: 15, color: Colors.grey),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
-                noSourceText, // 다국어 텍스트 적용
-                style: const TextStyle(fontSize: 12, fontStyle: FontStyle.italic, color: Colors.orange),
+                noSourceText,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontStyle: FontStyle.italic,
+                  color: Colors.grey,
+                ),
               ),
             ),
           ],
@@ -1054,84 +1414,67 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
       );
     }
 
-    // URL 패턴으로 URL 추출 시도
-    final urlPattern = r'^(https?:\/\/)?([\w\-]+\.)+[\w\-]+(\/[\w\-./?%&=]*)?$';
+    const urlPattern = r'^(https?:\/\/)?([\w\-]+\.)+[\w\-]+(\/[\w\-./?%&=]*)?$';
     final regex = RegExp(urlPattern);
     final isUrlOnly = regex.hasMatch(sourceText.trim());
     String? specificUrl;
-    String summary = sourceText; // 기본값
+    String summary = sourceText;
     bool useGeneralSource = false;
 
     if (isUrlOnly) {
       specificUrl = sourceText.trim();
-      summary = specificSourceBaseText; // URL만 있을 때 기본 텍스트 (다국어 적용)
+      summary = specificSourceBaseText;
     } else {
-      final urlMatch = RegExp(r'\(URL:\s*(https?://[^\)]+)\)').firstMatch(sourceText);
+      final urlMatch =
+          RegExp(r'\(URL:\s*(https?://[^\)]+)\)').firstMatch(sourceText);
       if (urlMatch != null) {
         specificUrl = urlMatch.group(1);
         summary = sourceText.substring(0, urlMatch.start).trim();
       } else {
-        if (!regex.hasMatch(sourceText.trim())) {
-          useGeneralSource = true;
-        }
         summary = sourceText;
         useGeneralSource = true;
       }
     }
 
-    // 최종적으로 표시할 위젯 결정
     if (useGeneralSource || specificUrl == null) {
-       // 요약 텍스트와 함께 일반 링크 표시
-      String displaySummary = summary.isNotEmpty ? "$summary ($generalSourceBaseText)" : generalSourceBaseText;
+      final displaySummary = summary.isNotEmpty
+          ? '$summary ($generalSourceBaseText)'
+          : generalSourceBaseText;
       return _buildGeneralSourceLink(displaySummary, generalSourceUrl);
-    } else {
-      // 특정 요약/텍스트와 추출된 특정 URL 링크 표시
-      return Padding(
-        padding: const EdgeInsets.only(top: 8.0),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Icon(Icons.source_outlined, size: 16, color: Colors.grey),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(summary.isNotEmpty ? summary : specificSourceBaseText, // 다국어 적용
-                       style: const TextStyle(fontSize: 12, fontStyle: FontStyle.italic, color: Colors.grey)),
-                  GestureDetector(
-                    onTap: () => _launchUrl(specificUrl!, context),
-                    child: Text(
-                      specificUrl,
-                      style: const TextStyle(fontSize: 12, color: Colors.blue, decoration: TextDecoration.underline),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      );
     }
-  }
 
-  // 일반 출처 링크 위젯 생성 헬퍼
-  Widget _buildGeneralSourceLink(String text, String url) {
     return Padding(
       padding: const EdgeInsets.only(top: 8.0),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Icon(Icons.source_outlined, size: 16, color: Colors.grey),
+          const Icon(Icons.source_outlined, size: 15, color: Colors.grey),
           const SizedBox(width: 6),
           Expanded(
-            child: GestureDetector(
-               onTap: () => _launchUrl(url, context), // _launchUrl 헬퍼 함수 사용
-               child: Text(
-                 text,
-                 style: const TextStyle(fontSize: 12, color: Colors.blue, decoration: TextDecoration.underline),
-               ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  summary.isNotEmpty ? summary : specificSourceBaseText,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontStyle: FontStyle.italic,
+                    color: Colors.grey,
+                  ),
+                ),
+                GestureDetector(
+                  onTap: () => _launchUrl(specificUrl!, context),
+                  child: Text(
+                    specificUrl,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Colors.blue,
+                      decoration: TextDecoration.underline,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
             ),
           ),
         ],
@@ -1139,10 +1482,35 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     );
   }
 
-  // URL 실행 로직 헬퍼 함수 (오류 처리 포함)
+  Widget _buildGeneralSourceLink(String text, String url) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8.0),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.source_outlined, size: 15, color: Colors.grey),
+          const SizedBox(width: 6),
+          Expanded(
+            child: GestureDetector(
+              onTap: () => _launchUrl(url, context),
+              child: Text(
+                text,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: Colors.blue,
+                  decoration: TextDecoration.underline,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _launchUrl(String urlString, BuildContext context) async {
     final scaffoldMessenger = ScaffoldMessenger.of(context);
-    Uri? uri = Uri.tryParse(urlString);
+    final Uri? uri = Uri.tryParse(urlString);
 
     if (uri == null) {
       AppLogger.error('Invalid URL format: $urlString');
@@ -1159,13 +1527,11 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
           mode: LaunchMode.externalApplication,
         );
         if (!launched) {
-          AppLogger.warning('Could not launch $urlString');
           scaffoldMessenger.showSnackBar(
             SnackBar(content: Text('링크를 열 수 없습니다: $urlString')),
           );
         }
       } else {
-        AppLogger.warning('Could not launch $urlString');
         scaffoldMessenger.showSnackBar(
           SnackBar(content: Text('링크를 여는 중 오류 발생: $urlString')),
         );
@@ -1177,14 +1543,60 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
       );
     }
   }
+}
 
-  void _toggleFoodSelection(String foodName) {
-    setState(() {
-      if (_selectedFoodNames.contains(foodName)) {
-        _selectedFoodNames.remove(foodName);
-      } else {
-        _selectedFoodNames.add(foodName);
-      }
-    });
+class _TrafficLightLamp extends StatelessWidget {
+  final TrafficLightStatus status;
+
+  const _TrafficLightLamp({required this.status});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1F2937),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _bulb(
+            color: const Color(0xFFEF4444),
+            active: status == TrafficLightStatus.red,
+          ),
+          const SizedBox(height: 5),
+          _bulb(
+            color: const Color(0xFFF59E0B),
+            active: status == TrafficLightStatus.yellow,
+          ),
+          const SizedBox(height: 5),
+          _bulb(
+            color: const Color(0xFF22C55E),
+            active: status == TrafficLightStatus.green,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bulb({required Color color, required bool active}) {
+    return Container(
+      width: 14,
+      height: 14,
+      decoration: BoxDecoration(
+        color: active ? color : color.withValues(alpha: 0.22),
+        shape: BoxShape.circle,
+        boxShadow: active
+            ? [
+                BoxShadow(
+                  color: color.withValues(alpha: 0.7),
+                  blurRadius: 8,
+                  spreadRadius: 1,
+                ),
+              ]
+            : null,
+      ),
+    );
   }
 }

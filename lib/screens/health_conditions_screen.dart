@@ -1,454 +1,683 @@
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import '../database/database_helper.dart';
 import '../models/health_condition.dart';
-import 'camera_screen.dart';
-import 'package:flutter/rendering.dart';
+import '../services/health_profile_service.dart';
+import '../theme/app_theme.dart';
+import '../utils/logger.dart';
 
 class HealthConditionsScreen extends StatefulWidget {
-  const HealthConditionsScreen({Key? key}) : super(key: key);
+  /// When true, displays onboarding-oriented wording (e.g., first-time setup).
+  final bool isOnboardingMode;
+
+  /// Optional custom primary CTA label.
+  final String? confirmButtonLabel;
+
+  const HealthConditionsScreen({
+    super.key,
+    this.isOnboardingMode = false,
+    this.confirmButtonLabel,
+  });
 
   @override
-  _HealthConditionsScreenState createState() => _HealthConditionsScreenState();
+  State<HealthConditionsScreen> createState() => _HealthConditionsScreenState();
 }
 
 class _HealthConditionsScreenState extends State<HealthConditionsScreen> {
-  final List<HealthCondition> _healthConditions = [];
+  final TextEditingController _customController = TextEditingController();
+  List<HealthCondition> _healthConditions = [];
+  List<String> _customConditions = [];
   bool _isLoading = true;
+  bool _isSaving = false;
+  bool _isSpecializedExpanded = false;
 
   @override
   void initState() {
     super.initState();
-    _loadHealthConditions();
+    _loadProfile();
   }
 
-  Future<void> _loadHealthConditions() async {
+  @override
+  void dispose() {
+    _customController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadProfile() async {
     setState(() => _isLoading = true);
-    
     try {
-      final conditions = await DatabaseHelper.instance.getHealthConditions();
-      
-      if (conditions.isEmpty) {
-        print('경고: 데이터베이스에서 건강 상태를 불러올 수 없습니다.');
-        // 기본 건강 상태 목록 직접 사용
-        _healthConditions.clear();
-        _healthConditions.addAll(defaultHealthConditions);
-      } else {
-        // SharedPreferences에서 저장된 선택 상태 불러오기
-        final prefs = await SharedPreferences.getInstance();
-        final savedSelections = prefs.getStringList('selectedHealthConditions') ?? [];
-        
-        // 저장된 선택 상태 적용
-        for (var condition in conditions) {
-          if (savedSelections.contains(condition.id.toString())) {
-            condition.isSelected = true;
-          }
-        }
-        
-        _healthConditions.clear();
-        _healthConditions.addAll(conditions);
-      }
-      
-      print('불러온 건강 상태 개수: ${_healthConditions.length}');
-    } catch (e) {
-      print('건강 상태 불러오기 오류: $e');
-      
-      // 오류 발생 시에도 기본 건강 상태 목록 직접 사용
-      _healthConditions.clear();
-      _healthConditions.addAll(defaultHealthConditions);
-      print('오류 발생으로 기본 건강 상태 목록을 사용합니다.');
-    } finally {
-      // UI 업데이트
+      final profile = await HealthProfileService.loadProfile();
+      final hasSelectedSpecialized = profile.allConditions.any(
+        (c) => c.group == HealthConditionGroup.specialized && c.isSelected,
+      );
+
+      if (!mounted) return;
       setState(() {
+        _healthConditions = profile.allConditions;
+        _customConditions = profile.customConditions;
+        _isSpecializedExpanded = hasSelectedSpecialized;
+        _isLoading = false;
+      });
+    } catch (e) {
+      AppLogger.error('건강 프로필 불러오기 오류', e);
+      if (!mounted) return;
+      setState(() {
+        _healthConditions = defaultHealthConditions
+            .map((c) => c.copyWith(isSelected: false))
+            .toList();
+        _customConditions = [];
         _isLoading = false;
       });
     }
   }
-  
-  // 건강 상태 선택 내용 저장
-  Future<void> _saveSelectedConditions() async {
+
+  int get _selectedTotalCount =>
+      _healthConditions.where((c) => c.isSelected).length +
+      _customConditions.length;
+
+  void _toggleCondition(HealthCondition target) {
+    setState(() {
+      final index = _healthConditions.indexWhere((c) => c.id == target.id);
+      if (index != -1) {
+        _healthConditions[index] =
+            _healthConditions[index].copyWith(isSelected: !target.isSelected);
+      }
+    });
+  }
+
+  void _addCustomCondition([String? presetText]) {
+    final raw = presetText ?? _customController.text;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return;
+
+    if (_customConditions.length >= HealthProfileService.maxCustomConditions) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            '직접 입력 조건은 최대 ${HealthProfileService.maxCustomConditions}개까지 추가할 수 있어요',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final updated =
+        HealthProfileService.addCustomCondition(_customConditions, trimmed);
+    setState(() {
+      _customConditions = updated;
+      if (presetText == null) {
+        _customController.clear();
+      }
+    });
+  }
+
+  void _removeCustomCondition(String tag) {
+    setState(() {
+      _customConditions =
+          HealthProfileService.removeCustomCondition(_customConditions, tag);
+    });
+  }
+
+  void _clearAllSelections() {
+    setState(() {
+      _healthConditions =
+          _healthConditions.map((c) => c.copyWith(isSelected: false)).toList();
+      _customConditions = [];
+    });
+  }
+
+  Future<void> _saveAndClose() async {
+    if (_isSaving) return;
+    setState(() => _isSaving = true);
+
     try {
-      final selectedIds = _healthConditions
-          .where((condition) => condition.isSelected)
-          .map((condition) => condition.id.toString())
-          .toList();
-      
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList('selectedHealthConditions', selectedIds);
-      print('선택한 건강 상태가 로컬에 저장되었습니다: $selectedIds');
+      await HealthProfileService.saveProfile(
+        conditions: _healthConditions,
+        customConditions: _customConditions,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
     } catch (e) {
-      print('건강 상태 저장 오류: $e');
+      AppLogger.error('건강 프로필 저장 오류', e);
+      if (mounted) {
+        setState(() => _isSaving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('프로필 저장 중 오류가 발생했습니다.')),
+        );
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    // 상태 표시줄 높이 가져오기
-    final double statusBarHeight = MediaQuery.of(context).padding.top;
-    // AppBar 높이 가져오기
-    const double appBarHeight = kToolbarHeight;
+    final popularList = _healthConditions
+        .where((c) => c.group == HealthConditionGroup.popular)
+        .toList();
+    final checkupList = _healthConditions
+        .where((c) => c.group == HealthConditionGroup.checkup)
+        .toList();
+    final specializedList = _healthConditions
+        .where((c) => c.group == HealthConditionGroup.specialized)
+        .toList();
 
-    // 카테고리별로 건강 상태 그룹화
-    final Map<String, List<HealthCondition>> categorizedConditions = {
-      '기본 건강 상태': _healthConditions.where((c) => [1, 2, 3, 4, 5].contains(c.id)).toList(),
-      '체중 & 체형 관리': _healthConditions.where((c) => [9, 10, 19].contains(c.id)).toList(),
-      '기타 만성질환': _healthConditions.where((c) => [16, 17, 18, 20].contains(c.id)).toList(),
-      '암 관련 건강 상태': _healthConditions.where((c) => [6, 7, 8, 11, 12, 13, 14, 15].contains(c.id)).toList(),
-    };
-
-    // 빈 카테고리 제거
-    categorizedConditions.removeWhere((key, value) => value.isEmpty);
+    final specializedSelectedCount =
+        specializedList.where((c) => c.isSelected).length;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle.dark, // 배경이 밝으므로 어두운 아이콘
+      value: SystemUiOverlayStyle.dark,
       child: Scaffold(
-        extendBodyBehindAppBar: true, // AppBar 뒤로 body 확장 유지
+        extendBodyBehindAppBar: true,
         appBar: AppBar(
-          title: const Text('맞춤 건강 상태 선택'),
-          backgroundColor: Colors.transparent,
+          backgroundColor: Colors.white.withValues(alpha: 0.85),
           elevation: 0,
-        ),
-        body: Stack( // Stack으로 감싸기
-          children: [
-            // 메인 콘텐츠 (기존 body 내용)
-            Container(
-              width: double.infinity,
-              height: double.infinity,
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Color(0xFFF4FBF4),
-                    Color(0xFFE8F5E9),
-                    Color(0xFFE0F2F1),
-                  ],
+          flexibleSpace: ClipRRect(
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+              child: Container(color: Colors.transparent),
+            ),
+          ),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back_ios_new_rounded),
+            onPressed: () => Navigator.of(context).pop(false),
+          ),
+          title: Text(
+            widget.isOnboardingMode ? '내 식단 목표 설정' : '건강 · 식단 프로필',
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+          actions: [
+            if (_selectedTotalCount > 0)
+              TextButton(
+                onPressed: _clearAllSelections,
+                child: const Text(
+                  '초기화',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                 ),
               ),
-              child: _isLoading
-                  ? const Center(child: CircularProgressIndicator())
-                  : SafeArea(
-                      // SafeArea는 그라데이션 오버레이 아래의 콘텐츠에만 적용
-                      top: false, // 상단 SafeArea는 직접 처리
-                      bottom: false, // 하단은 bottomNavigationBar에서 처리
-                      child: Padding(
-                        // 상태 표시줄 + AppBar 높이만큼 상단 패딩 추가
-                        padding: EdgeInsets.only(top: statusBarHeight + appBarHeight),
-                        child: Column(
-                          children: [
-                            // 상단 안내 카드
-                            Container(
-                              margin: const EdgeInsets.fromLTRB(16, 0, 16, 8), // 상단 마진 제거
-                              padding: const EdgeInsets.all(20),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(20),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withOpacity(0.05),
-                                    blurRadius: 10,
-                                    offset: const Offset(0, 5),
-                                  ),
-                                ],
-                              ),
-                              child: Column(
-                                children: [
-                                  const Icon(
-                                    Icons.health_and_safety,
-                                    color: Color(0xFF34A853),
-                                    size: 36,
-                                  ),
-                                  const SizedBox(height: 12),
-                                  Text(
-                                    '나에게 맞는 건강 관리 옵션을 선택해 주세요',
-                                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                                      fontWeight: FontWeight.bold,
-                                      color: const Color(0xFF202124),
-                                    ),
-                                    textAlign: TextAlign.center,
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    '선택한 건강 상태에 따라 최적의 식단을 추천해 드립니다',
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      color: Colors.grey[600],
-                                    ),
-                                    textAlign: TextAlign.center,
-                                  ),
-                                ],
-                              ),
-                            ),
-                            
-                            // 건강 상태 목록
-                            Expanded(
-                              child: ListView.builder(
-                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                                itemCount: categorizedConditions.length,
-                                itemBuilder: (context, index) {
-                                  final category = categorizedConditions.keys.elementAt(index);
-                                  final conditions = categorizedConditions[category]!;
-                                  
-                                  return Container(
-                                    margin: const EdgeInsets.only(bottom: 20),
-                                    decoration: BoxDecoration(
-                                      color: Colors.white,
-                                      borderRadius: BorderRadius.circular(20),
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: Colors.black.withOpacity(0.03),
-                                          blurRadius: 10,
-                                          offset: const Offset(0, 5),
-                                        ),
-                                      ],
-                                    ),
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        // 카테고리 제목
-                                        Container(
-                                          width: double.infinity,
-                                          padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xFF34A853).withOpacity(0.1),
-                                            borderRadius: const BorderRadius.vertical(
-                                              top: Radius.circular(20),
-                                            ),
-                                          ),
-                                          child: Row(
-                                            children: [
-                                              Icon(
-                                                _getCategoryIcon(category),
-                                                color: const Color(0xFF34A853),
-                                                size: 22,
-                                              ),
-                                              const SizedBox(width: 10),
-                                              Text(
-                                                category,
-                                                style: const TextStyle(
-                                                  fontSize: 16,
-                                                  fontWeight: FontWeight.bold,
-                                                  color: Color(0xFF34A853),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                        
-                                        // 조건 목록
-                                        ...conditions.map((condition) => _buildConditionTile(condition)).toList(),
-                                      ],
-                                    ),
-                                  );
-                                },
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
+          ],
+        ),
+        body: Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                Color(0xFFE8FBF6),
+                Color(0xFFF8F9FB),
+              ],
+              stops: [0.0, 0.45],
             ),
-            // 상단 그라데이션 오버레이
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: Container(
-                height: statusBarHeight + 20, // 상태 표시줄 높이 + 약간의 추가 영역
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.black.withOpacity(0.20),
-                      Colors.black.withOpacity(0.0),
+          ),
+          child: SafeArea(
+            bottom: false,
+            child: _isLoading
+                ? const Center(
+                    child: CircularProgressIndicator(color: AppColors.primary),
+                  )
+                : ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+                    physics: const BouncingScrollPhysics(),
+                    children: [
+                      _buildHeaderCard(),
+                      const SizedBox(height: 16),
+                      _buildChipSectionCard(
+                        title: HealthConditionGroup.popular.title,
+                        subtitle: '가장 많이 선택하는 일상 식단 목표예요',
+                        icon: Icons.bolt_rounded,
+                        accentColor: AppColors.primary,
+                        conditions: popularList,
+                      ),
+                      const SizedBox(height: 14),
+                      _buildChipSectionCard(
+                        title: HealthConditionGroup.checkup.title,
+                        subtitle: '건강검진 수치나 평소 관리 중인 항목을 골라주세요',
+                        icon: Icons.favorite_rounded,
+                        accentColor: AppColors.secondary,
+                        conditions: checkupList,
+                      ),
+                      const SizedBox(height: 14),
+                      _buildCustomConditionCard(),
+                      const SizedBox(height: 14),
+                      _buildSpecializedCollapsibleCard(
+                        conditions: specializedList,
+                        selectedCount: specializedSelectedCount,
+                      ),
                     ],
-                    stops: const [0.0, 1.0],
+                  ),
+          ),
+        ),
+        bottomNavigationBar: _buildBottomBar(),
+      ),
+    );
+  }
+
+  Widget _buildHeaderCard() {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: const Color(0xFFD5F2EC)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.03),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 46,
+            height: 46,
+            decoration: BoxDecoration(
+              color: const Color(0xFFE0F2F1),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: const Icon(
+              Icons.tune_rounded,
+              color: AppColors.secondary,
+              size: 24,
+            ),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  widget.isOnboardingMode
+                      ? '딱 한 번만 설정해 두세요!'
+                      : '내 기준에 맞춰 신호등을 판독해요',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textPrimary,
                   ),
                 ),
+                const SizedBox(height: 4),
+                Text(
+                  '저장해 두면 다음부터 홈에서 사진만 찍어 바로 3초 신호등 분석을 받을 수 있어요.',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: Colors.grey.shade600,
+                    height: 1.4,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChipSectionCard({
+    required String title,
+    required String subtitle,
+    required IconData icon,
+    required Color accentColor,
+    required List<HealthCondition> conditions,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(22),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.03),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, color: accentColor, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            subtitle,
+            style: TextStyle(fontSize: 12.5, color: Colors.grey.shade600),
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: conditions.map(_buildConditionChip).toList(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConditionChip(HealthCondition condition) {
+    final isSelected = condition.isSelected;
+    return FilterChip(
+      label: Text(condition.name),
+      selected: isSelected,
+      onSelected: (_) => _toggleCondition(condition),
+      showCheckmark: true,
+      checkmarkColor: Colors.white,
+      selectedColor: AppColors.secondary,
+      backgroundColor: AppColors.background,
+      labelStyle: TextStyle(
+        color: isSelected ? Colors.white : AppColors.textPrimary,
+        fontSize: 13.5,
+        fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+      ),
+      side: BorderSide(
+        color: isSelected ? AppColors.secondary : Colors.grey.shade200,
+      ),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+      tooltip: condition.description,
+    );
+  }
+
+  Widget _buildCustomConditionCard() {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(22),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.03),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.edit_note_rounded, color: AppColors.secondary, size: 22),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '직접 입력 (알레르기 · 복용약 · 식습관)',
+                  style: TextStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '목록에 없는 알레르기, 복용 중인 약, 피하고 싶은 식재료를 자유롭게 추가하세요',
+            style: TextStyle(fontSize: 12.5, color: Colors.grey.shade600),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _customController,
+                  textInputAction: TextInputAction.done,
+                  maxLength: 30,
+                  onSubmitted: (_) => _addCustomCondition(),
+                  decoration: InputDecoration(
+                    counterText: '',
+                    hintText: '예: 갑각류 알레르기, 와파린 복용',
+                    hintStyle: TextStyle(
+                      color: Colors.grey.shade400,
+                      fontSize: 13.5,
+                    ),
+                    filled: true,
+                    fillColor: AppColors.background,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: () => _addCustomCondition(),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.secondary,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                ),
+                child: const Text(
+                  '추가',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          if (_customConditions.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _customConditions
+                  .map(
+                    (tag) => InputChip(
+                      label: Text(tag),
+                      onDeleted: () => _removeCustomCondition(tag),
+                      deleteIconColor: Colors.white,
+                      backgroundColor: AppColors.secondary,
+                      labelStyle: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Text(
+            '빠른 추가',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: Colors.grey.shade500,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: suggestedCustomConditions
+                .where(
+                  (s) => !_customConditions
+                      .any((c) => c.toLowerCase() == s.toLowerCase()),
+                )
+                .map(
+                  (suggestion) => ActionChip(
+                    label: Text('+ $suggestion'),
+                    onPressed: () => _addCustomCondition(suggestion),
+                    backgroundColor: const Color(0xFFF0FDF8),
+                    labelStyle: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.secondary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    side: const BorderSide(color: Color(0xFFB2DFDB)),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                )
+                .toList(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSpecializedCollapsibleCard({
+    required List<HealthCondition> conditions,
+    required int selectedCount,
+  }) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(22),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.03),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          initiallyExpanded: _isSpecializedExpanded,
+          onExpansionChanged: (expanded) {
+            setState(() => _isSpecializedExpanded = expanded);
+          },
+          tilePadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+          childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+          leading: const Icon(
+            Icons.medical_services_outlined,
+            color: AppColors.textBody,
+            size: 20,
+          ),
+          title: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '세부 전문 질환 관리',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+              if (selectedCount > 0)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: AppColors.chipBackground,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    '$selectedCount개 선택',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.secondary,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          subtitle: Text(
+            '신장 질환 · 임신성 당뇨 · 암 치료 중 식단 등',
+            style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+          ),
+          children: [
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: conditions.map(_buildConditionChip).toList(),
               ),
             ),
           ],
         ),
-        bottomNavigationBar: Container(
-          // ... (기존 bottomNavigationBar 내용 유지) ...
-           width: double.infinity,
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withOpacity(0.05),
-                blurRadius: 10,
-                offset: const Offset(0, -5),
-              ),
-            ],
-          ),
-          child: Container(
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFF34A853), Color(0xFF4285F4)],
-                begin: Alignment.centerLeft,
-                end: Alignment.centerRight,
-              ),
-              borderRadius: BorderRadius.circular(16),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.blue.withOpacity(0.3),
-                  blurRadius: 10,
-                  offset: const Offset(0, 5),
-                ),
-              ],
-            ),
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.transparent,
-                shadowColor: Colors.transparent,
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                ),
-              ),
-              onPressed: () async {
-                await _saveSelectedConditions();
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => CameraScreen(
-                      selectedHealthConditions: _healthConditions
-                          .where((c) => c.isSelected)
-                          .toList(), 
-                    ),
-                  ),
-                );
-              },
-              child: const Text(
-                '선택 완료하고 카메라 열기',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          ),
-        ),
       ),
     );
   }
-  
-  Widget _buildConditionTile(HealthCondition condition) {
+
+  Widget _buildBottomBar() {
+    final String buttonLabel = widget.confirmButtonLabel ??
+        (_selectedTotalCount > 0
+            ? (widget.isOnboardingMode
+                ? '$_selectedTotalCount개 기준으로 시작하기'
+                : '$_selectedTotalCount개 조건 저장하기')
+            : (widget.isOnboardingMode
+                ? '일반 건강 기준으로 시작하기'
+                : '조건 없이 일반 건강 기준 저장'));
+
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: condition.isSelected 
-            ? const Color(0xFF34A853).withOpacity(0.1)
-            : Colors.transparent,
-        borderRadius: BorderRadius.circular(12),
+      padding: EdgeInsets.fromLTRB(
+        20,
+        12,
+        20,
+        14 + MediaQuery.of(context).padding.bottom,
       ),
-      child: CheckboxListTile(
-        title: Text(
-          condition.name,
-          style: TextStyle(
-            fontWeight: FontWeight.w500,
-            color: condition.isSelected 
-                ? const Color(0xFF34A853)
-                : const Color(0xFF202124),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.06),
+            blurRadius: 16,
+            offset: const Offset(0, -4),
+          ),
+        ],
+      ),
+      child: SizedBox(
+        width: double.infinity,
+        height: 54,
+        child: ElevatedButton.icon(
+          onPressed: _isSaving ? null : _saveAndClose,
+          icon: _isSaving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Icon(Icons.check_circle_outline_rounded, size: 20),
+          label: Text(
+            _isSaving ? '저장 중...' : buttonLabel,
+            style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700),
           ),
         ),
-        subtitle: Text(
-          condition.description,
-          style: TextStyle(
-            fontSize: 13,
-            color: condition.isSelected 
-                ? const Color(0xFF34A853).withOpacity(0.8)
-                : Colors.grey[600],
-          ),
-        ),
-        secondary: Container(
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: condition.isSelected 
-                ? const Color(0xFF34A853).withOpacity(0.2)
-                : const Color(0xFF34A853).withOpacity(0.05),
-            shape: BoxShape.circle,
-          ),
-          child: Icon(
-            _getIconForCondition(condition.id),
-            color: condition.isSelected 
-                ? const Color(0xFF34A853)
-                : Colors.grey[600],
-            size: 24,
-          ),
-        ),
-        value: condition.isSelected,
-        activeColor: const Color(0xFF34A853),
-        checkColor: Colors.white,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-        ),
-        onChanged: (bool? value) async {
-          final updatedCondition = condition.copyWith(
-            isSelected: value ?? false,
-          );
-          
-          await DatabaseHelper.instance
-              .updateHealthCondition(updatedCondition);
-          
-          setState(() {
-            final index = _healthConditions.indexWhere((c) => c.id == condition.id);
-            if (index != -1) {
-              _healthConditions[index] = updatedCondition;
-            }
-          });
-          
-          // 선택 상태 변경 시 로컬에 저장
-          await _saveSelectedConditions();
-        },
       ),
     );
   }
-  
-  IconData _getIconForCondition(int id) {
-    switch (id) {
-      case 1: return Icons.medical_information;  // 콜레스테롤
-      case 2: return Icons.monitor_heart;        // 당뇨
-      case 3: return Icons.favorite;             // 고혈압
-      case 4: return Icons.sick;                 // 위장 질환
-      case 5: return Icons.warning_amber;        // 알레르기
-      case 6:                                    // 유방암
-      case 7:                                    // 대장암
-      case 8:                                    // 폐암
-      case 11:                                   // 위암
-      case 12:                                   // 간암
-      case 13:                                   // 췌장암
-      case 14:                                   // 갑상선암
-      case 15: return Icons.healing;             // 전립선암
-      case 9: return Icons.fitness_center;       // 근육질 몸만들기
-      case 10: return Icons.line_weight;         // 살빼기
-      case 16: return Icons.personal_injury;     // 통풍 (임시 아이콘)
-      case 17: return Icons.health_and_safety_outlined; // 대사증후군 (임시 아이콘)
-      case 18: return Icons.water_drop;          // 고지혈증 (임시 아이콘, 혈액 관련)
-      case 19: return Icons.monitor_weight_outlined; // 비만
-      case 20: return Icons.food_bank_outlined;  // 지방간 (임시 아이콘)
-      default: return Icons.health_and_safety;   // 기본 아이콘
-    }
-  }
-  
-  IconData _getCategoryIcon(String category) {
-    switch (category) {
-      case '기본 건강 상태':
-        return Icons.favorite;
-      case '암 관련 건강 상태':
-        return Icons.healing;
-      case '체중 & 체형 관리':
-        return Icons.fitness_center;
-      case '기타 만성질환': // 새 카테고리 아이콘
-        return Icons.monitor_weight; // 예시 아이콘
-      default:
-        return Icons.health_and_safety;
-    }
-  }
-} 
+}

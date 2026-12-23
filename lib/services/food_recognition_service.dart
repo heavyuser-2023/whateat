@@ -23,27 +23,56 @@ class FoodRecognitionService {
   static const Map<String, dynamic> responseSchema = {
     'type': 'OBJECT',
     'properties': {
+      'photo_type': {
+        'type': 'STRING',
+        'enum': ['meal', 'menu', 'nutrition_label'],
+        'description': '사진 유형 (meal: 실제 음식/밥상, menu: 메뉴판/배달앱, nutrition_label: 영양성분표/원재료)',
+      },
+      'traffic_light': {
+        'type': 'STRING',
+        'enum': ['green', 'yellow', 'red'],
+        'description': '건강 목표/상태 기준 식단 신호등 판정 (green: 안심, yellow: 조절 필요, red: 주의)',
+      },
+      'headline': {
+        'type': 'STRING',
+        'description': '3초 만에 읽히는 한 줄 핵심 판정 요약 (35자 이내)',
+      },
       'recognized_food': {
         'type': 'STRING',
-        'description': '인식된 주 요리 음식 이름',
+        'description': '인식된 주 요리 음식, 메뉴판 종류 또는 제품 이름',
       },
       'evaluation': {
         'type': 'STRING',
-        'description': '건강 상태를 고려한 전반적인 평가 (객관적이고 과학적인 근거 기반)',
+        'description': '건강 상태를 고려한 전반적인 평가 (객관적이고 과학적인 근거 기반, 2~3문장)',
+      },
+      'eating_tips': {
+        'type': 'ARRAY',
+        'description': '바로 실천할 수 있는 현실적인 섭취 꿀팁 2~3개',
+        'items': {'type': 'STRING'},
+      },
+      'caution_points': {
+        'type': 'ARRAY',
+        'description': '주의해야 할 핵심 영양소/성분 태그 0~4개 (예: 나트륨 주의, 당류 높음)',
+        'items': {'type': 'STRING'},
+      },
+      'avoid_foods': {
+        'type': 'ARRAY',
+        'description': '피하면 좋은 메뉴, 주의 원재료, 또는 줄이면 좋은 구성 요소 0~3개',
+        'items': {'type': 'STRING'},
       },
       'recommendations': {
         'type': 'ARRAY',
-        'description': '건강 상태에 적합한 추천 음식 목록 (인식된 음식 이름만 포함)',
+        'description': '사진 유형에 맞는 음식 적합도 평가 또는 추천 음식 목록',
         'items': {
           'type': 'OBJECT',
           'properties': {
             'name': {
               'type': 'STRING',
-              'description': '추천 음식 이름',
+              'description': '음식 또는 제품 이름',
             },
             'description': {
               'type': 'STRING',
-              'description': '왜 이 음식이 추천되는지 설명 (객관적이고 과학적인 근거 기반)',
+              'description': '적합도 이유 및 과학적 근거 설명',
             },
             'compatibilityScore': {
               'type': 'NUMBER',
@@ -59,8 +88,28 @@ class FoodRecognitionService {
         },
       },
     },
-    'required': ['recognized_food', 'evaluation', 'recommendations'],
-    'propertyOrdering': ['recognized_food', 'evaluation', 'recommendations'],
+    'required': [
+      'photo_type',
+      'traffic_light',
+      'headline',
+      'recognized_food',
+      'evaluation',
+      'eating_tips',
+      'caution_points',
+      'avoid_foods',
+      'recommendations',
+    ],
+    'propertyOrdering': [
+      'photo_type',
+      'traffic_light',
+      'headline',
+      'recognized_food',
+      'evaluation',
+      'eating_tips',
+      'caution_points',
+      'avoid_foods',
+      'recommendations',
+    ],
   };
   
   final Dio _dio = Dio();
@@ -322,7 +371,8 @@ class FoodRecognitionService {
 
       final List<dynamic> recommendationsList = jsonResponse['recommendations'] ?? [];
       final List<FoodRecommendation> recommendations = recommendationsList
-          .map((item) => FoodRecommendation.fromMap(item))
+          .whereType<Map>()
+          .map((item) => FoodRecommendation.fromMap(Map<String, dynamic>.from(item)))
           .toList();
 
       String recognizedFoodString = '음식 이름 없음';
@@ -343,10 +393,36 @@ class FoodRecognitionService {
         }
       }
 
+      final photoType = AnalysisPhotoType.fromStorage(
+        jsonResponse['photo_type']?.toString(),
+      );
+
+      final double? topScore = recommendations.isNotEmpty
+          ? recommendations
+              .map((r) => r.compatibilityScore)
+              .reduce((a, b) => a > b ? a : b)
+          : null;
+
+      final trafficLight = TrafficLightStatus.fromStorage(
+        jsonResponse['traffic_light']?.toString(),
+        fallbackScore: topScore,
+      );
+
+      final String headline = jsonResponse['headline']?.toString().trim() ?? '';
+      final List<String> eatingTips = _parseStringList(jsonResponse['eating_tips']);
+      final List<String> cautionPoints = _parseStringList(jsonResponse['caution_points']);
+      final List<String> avoidFoods = _parseStringList(jsonResponse['avoid_foods']);
+
       return FoodAnalysisResult(
         recognizedFood: recognizedFoodString,
         evaluation: evaluationString,
         recommendations: recommendations,
+        photoType: photoType,
+        trafficLight: trafficLight,
+        headline: headline,
+        eatingTips: eatingTips,
+        cautionPoints: cautionPoints,
+        avoidFoods: avoidFoods,
       );
     } catch (e, stack) {
       AppLogger.error('Response parsing error', e, stack);
@@ -356,6 +432,14 @@ class FoodRecognitionService {
         recommendations: [],
       );
     }
+  }
+
+  List<String> _parseStringList(dynamic raw) {
+    if (raw is! List) return const [];
+    return raw
+        .map((item) => item?.toString().trim() ?? '')
+        .where((text) => text.isNotEmpty)
+        .toList();
   }
 
   Future<Uint8List> _compressImage(File imageFile, int maxSizeInBytes) async {

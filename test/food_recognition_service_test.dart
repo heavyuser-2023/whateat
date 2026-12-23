@@ -28,8 +28,28 @@ void main() {
 
       final schema = generationConfig['responseSchema'] as Map<String, dynamic>;
       expect(schema['type'], 'OBJECT');
-      expect(schema['required'], ['recognized_food', 'evaluation', 'recommendations']);
+      expect(schema['required'], [
+        'photo_type',
+        'traffic_light',
+        'headline',
+        'recognized_food',
+        'evaluation',
+        'eating_tips',
+        'caution_points',
+        'avoid_foods',
+        'recommendations',
+      ]);
       final props = schema['properties'] as Map<String, dynamic>;
+      expect((props['photo_type'] as Map<String, dynamic>)['enum'], [
+        'meal',
+        'menu',
+        'nutrition_label',
+      ]);
+      expect((props['traffic_light'] as Map<String, dynamic>)['enum'], [
+        'green',
+        'yellow',
+        'red',
+      ]);
       final itemSchema = (props['recommendations'] as Map<String, dynamic>)['items']
           as Map<String, dynamic>;
       expect(
@@ -68,7 +88,7 @@ void main() {
       expect(service.formatUsageMetadata({}), isNull);
     });
 
-    test('parses pure JSON Structured Outputs response cleanly', () {
+    test('parses pure JSON Structured Outputs response with 3-mode traffic light fields cleanly', () {
       final response = {
         'candidates': [
           {
@@ -76,7 +96,7 @@ void main() {
               'parts': [
                 {
                   'text':
-                      '{"recognized_food":"연어 샐러드","evaluation":"오메가-3가 풍부합니다.","recommendations":[{"name":"연어 샐러드","description":"심혈관 건강에 도움이 됩니다.","compatibilityScore":0.92,"source":"https://www.heart.org/"}]}',
+                      '{"photo_type":"meal","traffic_light":"green","headline":"혈당 부담이 낮은 균형 잡힌 한 끼예요","recognized_food":"연어 샐러드","evaluation":"오메가-3가 풍부합니다.","eating_tips":["채소를 먼저 드세요","드레싱은 찍어 드세요"],"caution_points":["드레싱 당류 체크"],"avoid_foods":["크루통 과다"],"recommendations":[{"name":"연어 샐러드","description":"심혈관 건강에 도움이 됩니다.","compatibilityScore":0.92,"source":"https://www.heart.org/"}]}',
                 },
               ],
             },
@@ -92,8 +112,14 @@ void main() {
 
       final result = service.parseGeminiResponse(response, elapsedMs: 620);
 
+      expect(result.photoType.storageKey, 'meal');
+      expect(result.trafficLight.storageKey, 'green');
+      expect(result.headline, '혈당 부담이 낮은 균형 잡힌 한 끼예요');
       expect(result.recognizedFood, '연어 샐러드');
       expect(result.evaluation, '오메가-3가 풍부합니다.');
+      expect(result.eatingTips, ['채소를 먼저 드세요', '드레싱은 찍어 드세요']);
+      expect(result.cautionPoints, ['드레싱 당류 체크']);
+      expect(result.avoidFoods, ['크루통 과다']);
       expect(result.recommendations, hasLength(1));
       expect(result.recommendations.first.name, '연어 샐러드');
       expect(result.recommendations.first.compatibilityScore, 0.92);

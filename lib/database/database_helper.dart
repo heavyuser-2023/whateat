@@ -24,7 +24,7 @@ class DatabaseHelper {
 
     return await openDatabase(
       path,
-      version: 5,
+      version: 6,
       onCreate: _createDB,
       onUpgrade: _upgradeDB,
     );
@@ -148,6 +148,27 @@ class DatabaseHelper {
       } catch (e) {
         AppLogger.error('Error upgrading to v5', e);
       }
+    }
+
+    if (oldVersion < 6) {
+      final v6Conditions = defaultHealthConditions
+          .where((c) => c.id >= 21)
+          .toList();
+      for (final condition in v6Conditions) {
+        try {
+          final existing = await db.query(
+            'health_conditions',
+            where: 'id = ?',
+            whereArgs: [condition.id],
+          );
+          if (existing.isEmpty) {
+            await db.insert('health_conditions', condition.toMap());
+          }
+        } catch (e) {
+          AppLogger.error('Failed to add v6 condition ${condition.name}', e);
+        }
+      }
+      AppLogger.info('Upgraded health_conditions to v6');
     }
   }
 

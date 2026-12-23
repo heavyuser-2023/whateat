@@ -364,11 +364,17 @@ class DietPdfService {
             : _buildContinuationHeader('What Eat AI 음식 분석 리포트'),
         footer: (context) => _buildFooter(context),
         build: (context) {
+          final trafficColor = _trafficPdfColor(analysisResult.trafficLight);
+          final headlineText = analysisResult.headline.trim().isNotEmpty
+              ? analysisResult.headline.trim()
+              : analysisResult.trafficLight.defaultSubtitle;
+
           final widgets = <pw.Widget>[
             _buildReportBanner(
-              title: 'What Eat AI 음식 분석 리포트',
-              subtitle: '건강 상태 기반 맞춤형 음식 추천 결과',
-              badgeText: 'AI 분석',
+              title: 'What Eat AI 식단 신호등 리포트',
+              subtitle:
+                  '${analysisResult.photoType.badgeLabel} · ${analysisResult.trafficLight.label}',
+              badgeText: analysisResult.trafficLight.label,
               generatedAt: timestamp,
             ),
             pw.SizedBox(height: 14),
@@ -377,7 +383,7 @@ class DietPdfService {
               decoration: pw.BoxDecoration(
                 color: PdfColors.white,
                 borderRadius: pw.BorderRadius.circular(10),
-                border: pw.Border.all(color: _borderColor),
+                border: pw.Border.all(color: trafficColor, width: 1.1),
               ),
               child: pw.Row(
                 crossAxisAlignment: pw.CrossAxisAlignment.start,
@@ -403,36 +409,82 @@ class DietPdfService {
                     child: pw.Column(
                       crossAxisAlignment: pw.CrossAxisAlignment.start,
                       children: [
+                        pw.Row(
+                          children: [
+                            pw.Container(
+                              padding: const pw.EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: pw.BoxDecoration(
+                                color: trafficColor,
+                                borderRadius: pw.BorderRadius.circular(8),
+                              ),
+                              child: pw.Text(
+                                analysisResult.trafficLight.label,
+                                style: pw.TextStyle(
+                                  fontSize: 8.5,
+                                  fontWeight: pw.FontWeight.bold,
+                                  color: PdfColors.white,
+                                ),
+                              ),
+                            ),
+                            pw.SizedBox(width: 6),
+                            pw.Container(
+                              padding: const pw.EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: pw.BoxDecoration(
+                                color: _surfaceGray,
+                                borderRadius: pw.BorderRadius.circular(8),
+                                border: pw.Border.all(color: _borderColor),
+                              ),
+                              child: pw.Text(
+                                analysisResult.photoType.badgeLabel,
+                                style: pw.TextStyle(
+                                  fontSize: 8,
+                                  fontWeight: pw.FontWeight.bold,
+                                  color: _textSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        pw.SizedBox(height: 6),
                         pw.Text(
-                          '인식된 메뉴 / 음식',
+                          headlineText,
                           style: pw.TextStyle(
-                            fontSize: 9,
+                            fontSize: 12.5,
                             fontWeight: pw.FontWeight.bold,
-                            color: _primaryColor,
+                            color: _textPrimary,
                           ),
                         ),
                         pw.SizedBox(height: 4),
                         pw.Text(
                           analysisResult.recognizedFood.trim().isEmpty
-                              ? '메뉴 분석 결과'
+                              ? '음식 분석 결과'
                               : analysisResult.recognizedFood.trim(),
-                          style: pw.TextStyle(
-                            fontSize: 13,
-                            fontWeight: pw.FontWeight.bold,
-                            color: _textPrimary,
+                          style: const pw.TextStyle(
+                            fontSize: 10,
+                            color: _textSecondary,
                           ),
                         ),
+                        if (analysisResult.cautionPoints.isNotEmpty) ...[
+                          pw.SizedBox(height: 8),
+                          _buildTagWrap(analysisResult.cautionPoints),
+                        ],
                         if (healthConditions.isNotEmpty) ...[
-                          pw.SizedBox(height: 10),
+                          pw.SizedBox(height: 8),
                           pw.Text(
-                            '고려한 건강 상태',
+                            '판독 기준 건강 조건',
                             style: pw.TextStyle(
-                              fontSize: 8.5,
+                              fontSize: 8,
                               fontWeight: pw.FontWeight.bold,
                               color: _textSecondary,
                             ),
                           ),
-                          pw.SizedBox(height: 4),
+                          pw.SizedBox(height: 3),
                           _buildTagWrap(healthConditions),
                         ],
                       ],
@@ -482,10 +534,79 @@ class DietPdfService {
             ]);
           }
 
+          if (analysisResult.eatingTips.isNotEmpty) {
+            widgets.addAll([
+              pw.SizedBox(height: 12),
+              pw.Container(
+                width: double.infinity,
+                padding: const pw.EdgeInsets.all(14),
+                decoration: pw.BoxDecoration(
+                  color: PdfColors.white,
+                  borderRadius: pw.BorderRadius.circular(10),
+                  border: pw.Border.all(
+                    color: const PdfColor.fromInt(0xFFB2DFDB),
+                  ),
+                ),
+                child: pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Text(
+                      '이렇게 드시면 좋아요 (섭취 꿀팁)',
+                      style: pw.TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: pw.FontWeight.bold,
+                        color: _primaryColor,
+                      ),
+                    ),
+                    pw.SizedBox(height: 6),
+                    ...analysisResult.eatingTips.asMap().entries.map(
+                          (entry) => pw.Padding(
+                            padding: const pw.EdgeInsets.only(bottom: 4),
+                            child: pw.Text(
+                              '${entry.key + 1}. ${entry.value}',
+                              style: const pw.TextStyle(
+                                fontSize: 9.5,
+                                color: _textPrimary,
+                                lineSpacing: 2.5,
+                              ),
+                            ),
+                          ),
+                        ),
+                  ],
+                ),
+              ),
+            ]);
+          }
+
+          if (analysisResult.avoidFoods.isNotEmpty) {
+            widgets.addAll([
+              pw.SizedBox(height: 10),
+              pw.Container(
+                width: double.infinity,
+                padding: const pw.EdgeInsets.all(12),
+                decoration: pw.BoxDecoration(
+                  color: const PdfColor.fromInt(0xFFFEF2F2),
+                  borderRadius: pw.BorderRadius.circular(10),
+                  border: pw.Border.all(
+                    color: const PdfColor.fromInt(0xFFFECACA),
+                  ),
+                ),
+                child: pw.Text(
+                  '피하거나 줄이면 좋은 항목: ${analysisResult.avoidFoods.join(', ')}',
+                  style: pw.TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: pw.FontWeight.bold,
+                    color: _dangerColor,
+                  ),
+                ),
+              ),
+            ]);
+          }
+
           widgets.addAll([
             pw.SizedBox(height: 16),
             _buildSectionHeading(
-              '맞춤 추천 음식 (${analysisResult.recommendations.length}개)',
+              '${analysisResult.photoType.recommendationsHeading} (${analysisResult.recommendations.length}개)',
             ),
             pw.SizedBox(height: 8),
           ]);
@@ -1265,6 +1386,17 @@ class DietPdfService {
   static String _formatKoreanDateTime(DateTime date) {
     final weekday = _koreanWeekdays[date.weekday - 1];
     return '${DateFormat('yyyy.MM.dd').format(date)} ($weekday) ${DateFormat('HH:mm').format(date)}';
+  }
+
+  static PdfColor _trafficPdfColor(TrafficLightStatus status) {
+    switch (status) {
+      case TrafficLightStatus.green:
+        return const PdfColor.fromInt(0xFF16A34A);
+      case TrafficLightStatus.yellow:
+        return _amberColor;
+      case TrafficLightStatus.red:
+        return _dangerColor;
+    }
   }
 
   static String _truncate(String value, int maxLength) {
